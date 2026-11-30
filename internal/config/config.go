@@ -355,6 +355,12 @@ func ParseServerFlags(args []string) (ServerConfig, error) {
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
 	}
+	if fs.NArg() > 0 {
+		if fs.Arg(0) == "list" {
+			return cfg, errors.New("use 'expose list' to list tunnels and published sites")
+		}
+		return cfg, fmt.Errorf("unexpected server argument %q (see expose server --help)", fs.Arg(0))
+	}
 
 	cfg.ListenHTTPS = normalizeListenAddr(cfg.ListenHTTPS)
 	cfg.ListenHTTP = normalizeListenAddr(cfg.ListenHTTP)

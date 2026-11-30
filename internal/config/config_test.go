@@ -24,6 +24,20 @@ func TestNormalizeDomainHost(t *testing.T) {
 	}
 }
 
+func TestServerRejectsUnexpectedArguments(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"list"}, "use 'expose list'"},
+		{[]string{"--domain=example.com", "typo"}, `unexpected server argument "typo"`},
+	} {
+		if _, err := ParseServerFlags(tc.args); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("ParseServerFlags(%q): got %v, want error containing %q", tc.args, err, tc.want)
+		}
+	}
+}
+
 func TestTunnelRetentionConfig(t *testing.T) {
 	t.Setenv("EXPOSE_TUNNEL_RETENTION", "")
 	cfg, err := ParseServerFlags([]string{"--domain=example.com"})

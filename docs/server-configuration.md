@@ -149,6 +149,12 @@ Active transfers may outlive `EXPOSE_REQUEST_TIMEOUT`. It bounds request-body in
 
 On WebSocket and HTTP/3 compatibility tunnels, the two queued-response byte settings bound retained streamed HTTP body buffers waiting for public consumers. They account for each slice's full capacity, including pooled spare capacity, and release reservations on consumption, cancellation, and disconnect. Exhausting either limit aborts the affected transfer; it does not enlarge queues or block unrelated response dispatch. Dedicated multi-stream HTTP/3 workers use QUIC flow control instead. These budgets are not process-memory limits and do not cover inline responses, application WebSocket queues, or transport buffers. Both settings must be positive. A per-tunnel limit above the global limit is still constrained by the global limit.
 
+Application WebSocket write queues have [separate fixed byte limits](architecture-overview.md):
+8 MiB per socket, 16 MiB per tunnel, and 128 MiB across tunnels at each endpoint.
+They apply to queued and in-flight writes, in addition to the message-count limits.
+On shared tunnels the maximum application WebSocket payload is **8 MiB minus
+64 bytes** in either direction. Larger messages receive close code 1009 at ingress.
+
 - The server always starts HTTP/3 on the same listen address as HTTPS (`EXPOSE_LISTEN_HTTPS`).
 - There is no separate QUIC listen setting in current versions.
 - For clients using QUIC (`--transport=quic`), your public TCP and UDP paths must use the same authority/port.

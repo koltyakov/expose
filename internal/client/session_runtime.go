@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/koltyakov/expose/internal/bytebudget"
 	"github.com/koltyakov/expose/internal/timerpool"
 	"github.com/koltyakov/expose/internal/tunnelproto"
 	"github.com/koltyakov/expose/internal/tunneltransport"
@@ -109,9 +110,10 @@ type clientSessionRuntime struct {
 	readErr      chan error
 	keepaliveErr chan error
 
-	wsMu     sync.RWMutex
-	wsConns  map[string]*localWebSocket
-	wsClosed bool
+	wsMu             sync.RWMutex
+	wsConns          map[string]*localWebSocket
+	wsClosed         bool
+	queuedWebSockets bytebudget.Counter
 
 	streamedMu       sync.Mutex
 	streamedReqState map[string]*streamedRequestState

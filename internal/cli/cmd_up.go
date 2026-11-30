@@ -35,15 +35,27 @@ func runUp(ctx context.Context, args []string) int {
 	configFile := "expose.yml"
 	fs.StringVar(&configFile, "f", configFile, "Path to expose YAML config")
 	fs.StringVar(&configFile, "file", configFile, "Path to expose YAML config")
+	var hosts []string
+	fs.Func("only-host", "Start only this project's subdomain (repeatable)", func(value string) error {
+		host := config.NormalizeTunnelSubdomain(value)
+		if host == "" {
+			return errors.New("subdomain is required")
+		}
+		if err := config.ValidateTunnelSubdomain(host); err != nil {
+			return err
+		}
+		hosts = append(hosts, host)
+		return nil
+	})
 	if err := fs.Parse(args); err != nil {
 		return flagParseExitCode(err, "up command error:")
 	}
 	if fs.NArg() != 0 {
-		fmt.Fprintln(os.Stderr, "usage: expose up [-f expose.yml] [--profile NAME]")
+		fmt.Fprintln(os.Stderr, "usage: expose up [-f expose.yml] [--profile NAME] [--only-host SUBDOMAIN]...")
 		return 2
 	}
 
-	return runUpFromFileWithProfile(ctx, configFile, profile)
+	return runUpFromFileWithProfile(ctx, configFile, profile, hosts)
 }
 
 func runUpInit(ctx context.Context, args []string) int {
@@ -74,14 +86,17 @@ func runUpInit(ctx context.Context, args []string) int {
 }
 
 func runUpFromFile(ctx context.Context, path string) int {
-	return runUpFromFileWithProfile(ctx, path, "")
+	return runUpFromFileWithProfile(ctx, path, "", nil)
 }
 
-func runUpFromFileWithProfile(ctx context.Context, path, profile string) int {
+func runUpFromFileWithProfile(ctx context.Context, path, profile string, hosts []string) int {
 	preEnvServer, preEnvAPIKey := capturePreDotEnv()
 	dotEnvKeys := loadClientEnvFromDotEnv(".env")
 
 	cfg, err := loadUpConfigFile(path)
+	if err == nil {
+		cfg.Tunnels, err = selectUpHosts(cfg.Tunnels, hosts)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "up config error:", err)
 		return 2
@@ -266,6 +281,31 @@ func runUpFromFileWithProfile(ctx context.Context, path, profile string) int {
 		return 1
 	}
 	return 0
+}
+
+// Select after full config validation, but before resolving credentials or
+// preparing routes. Every subsequent consumer sees the same set of routes.
+func selectUpHosts(routes []upTunnelConfig, hosts []string) ([]upTunnelConfig, error) {
+	if len(hosts) == 0 {
+		return routes, nil
+	}
+	found := make(map[string]bool, len(hosts))
+	for _, host := range hosts {
+		found[host] = false
+	}
+	var selected []upTunnelConfig
+	for _, route := range routes {
+		if _, wanted := found[route.Subdomain]; wanted {
+			selected = append(selected, route)
+			found[route.Subdomain] = true
+		}
+	}
+	for _, host := range hosts {
+		if !found[host] {
+			return nil, fmt.Errorf("--only-host: no routes for subdomain %q", host)
+		}
+	}
+	return selected, nil
 }
 
 func resolveUpAccess(access upAccessConfig) (upAccessConfig, error) {

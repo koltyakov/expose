@@ -51,11 +51,17 @@ func (*regressionMessageTransport) SetReadLimit(int64) {}
 func (s *regressionMessageTransport) Close() error     { s.once.Do(func() { close(s.closed) }); return nil }
 
 func TestSessionOverflowCloseDoesNotBlockResponseDispatch(t *testing.T) {
+	t.Run("message count", func(t *testing.T) { testWSOverflowDispatch(t, 1, []byte("x")) })
+	t.Run("retained bytes", func(t *testing.T) { testWSOverflowDispatch(t, 64, make([]byte, 1, 4<<20)) })
+}
+
+func testWSOverflowDispatch(t *testing.T, slots int, chunk []byte) {
+	t.Helper()
 	writer := &blockedRegressionSessionWriter{release: make(chan struct{}), async: make(chan tunnelproto.Message, 2)}
 	transport := &regressionMessageTransport{msgs: make(chan tunnelproto.Message, 2), closed: make(chan struct{})}
 	pending := newPendingRequest()
-	ws := newWSStream(1)
-	ws.ch <- tunnelproto.Message{Kind: tunnelproto.KindWSData}
+	ws := newWSStream(slots)
+	ws.Send(tunnelproto.Message{Kind: tunnelproto.KindWSData, WSData: &tunnelproto.WSData{ID: "stalled", Data: chunk}}, 0)
 	sess := &session{tunnelID: "control-regression", writer: writer, transport: transport, pending: map[string]*pendingRequest{"http": pending}, wsPending: map[string]*wsStream{"stalled": ws}}
 	sess.pendingCount.Store(1)
 	srv := New(config.ServerConfig{}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), "test")
@@ -70,7 +76,7 @@ func TestSessionOverflowCloseDoesNotBlockResponseDispatch(t *testing.T) {
 		case <-time.After(time.Second):
 		}
 	}()
-	transport.msgs <- tunnelproto.Message{Kind: tunnelproto.KindWSData, WSData: &tunnelproto.WSData{ID: "stalled", Data: []byte("overflow")}}
+	transport.msgs <- tunnelproto.Message{Kind: tunnelproto.KindWSData, WSData: &tunnelproto.WSData{ID: "stalled", Data: chunk}}
 	transport.msgs <- tunnelproto.Message{Kind: tunnelproto.KindResponse, Response: &tunnelproto.HTTPResponse{ID: "http", Status: 200}}
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()

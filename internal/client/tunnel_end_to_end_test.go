@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -64,29 +65,10 @@ func newEndToEndProtectedTunnel(t testing.TB, transport string, upstreamHandler 
 	if _, err := store.CreateAPIKeyWithLimit(t.Context(), "e2e", auth.HashAPIKey("e2e-key", ""), -1); err != nil {
 		t.Fatal(err)
 	}
-	cert := selfSignedCertForLoopback(t)
-	key, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	certPath, keyPath := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
-	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeEndToEndCert(t, dir)
 	addr := endToEndListenAddress(t)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv := server.New(config.ServerConfig{
-		ListenHTTPS: addr, ListenHTTP: "127.0.0.1:0", BaseDomain: "example.com",
-		TLSMode: "auto", TLSCertFile: certPath, TLSKeyFile: keyPath, CertCacheDir: dir,
-		RequestTimeout: timeout, HTTPSWriteTimeout: timeout, MaxBodyBytes: 10 << 20,
-		ConnectTokenTTL: time.Minute, ClientPingTimeout: time.Minute,
-		HeartbeatCheckInterval: time.Minute, CleanupInterval: time.Hour, TunnelRetention: time.Hour,
-		ShutdownDrainTime: time.Second, ShutdownWaitTime: time.Second,
-		WAFEnabled: true, WAFBodyInspectLimit: 16 << 10,
-	}, store, logger, "test")
+	srv := server.New(endToEndServerConfig(addr, dir, timeout), store, logger, "test")
 	serverCtx, stopServer := context.WithCancel(context.Background())
 	serverDone := make(chan error, 1)
 	go func() { serverDone <- srv.Run(serverCtx) }()
@@ -172,6 +154,33 @@ func newEndToEndProtectedTunnel(t testing.TB, transport string, upstreamHandler 
 	}
 }
 
+func writeEndToEndCert(t testing.TB, dir string) {
+	t.Helper()
+	cert := selfSignedCertForLoopback(t)
+	key, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cert.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "key.pem"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func endToEndServerConfig(addr, dir string, timeout time.Duration) config.ServerConfig {
+	return config.ServerConfig{
+		ListenHTTPS: addr, ListenHTTP: "127.0.0.1:0", BaseDomain: "example.com",
+		TLSMode: "auto", TLSCertFile: filepath.Join(dir, "cert.pem"), TLSKeyFile: filepath.Join(dir, "key.pem"), CertCacheDir: dir,
+		RequestTimeout: timeout, HTTPSWriteTimeout: timeout, MaxBodyBytes: 10 << 20,
+		ConnectTokenTTL: time.Minute, ClientPingTimeout: time.Minute,
+		HeartbeatCheckInterval: time.Minute, CleanupInterval: time.Hour, TunnelRetention: time.Hour,
+		ShutdownDrainTime: time.Second, ShutdownWaitTime: time.Second,
+		WAFEnabled: true, WAFBodyInspectLimit: 16 << 10,
+	}
+}
+
 func endToEndListenAddress(t testing.TB) string {
 	t.Helper()
 	// TCP and UDP ephemeral ports are allocated independently. Check both so
@@ -200,6 +209,51 @@ func (h *endToEndTunnel) get(ctx context.Context, path string) (*http.Response, 
 	}
 	req.Host = "bench.example.com"
 	return h.client.Do(req)
+}
+
+func TestSharedWebSocketMessageLimitAtBothIngresses(t *testing.T) {
+	upstream := make(chan *websocket.Conn, 1)
+	upgrader := websocket.Upgrader{}
+	h := newEndToEndTunnel(t, "ws", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if conn, err := upgrader.Upgrade(w, r, nil); err == nil {
+			upstream <- conn
+		}
+	}), 10*time.Second)
+	dialer := websocket.Dialer{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, HandshakeTimeout: 5 * time.Second}
+	payload := bytes.Repeat([]byte("x"), tunneltransport.SharedWSMessageLimit+1)
+	for _, source := range []string{"visitor", "upstream"} {
+		t.Run(source, func(t *testing.T) {
+			visitor, _, err := dialer.DialContext(t.Context(), "wss"+strings.TrimPrefix(h.url, "https")+"/ws", http.Header{"Host": {"bench.example.com"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer visitor.Close()
+			app := <-upstream
+			defer app.Close()
+			sender, receiver := visitor, app
+			if source == "upstream" {
+				sender, receiver = app, visitor
+			}
+			deadline := time.Now().Add(10 * time.Second)
+			_ = sender.SetWriteDeadline(deadline)
+			_ = sender.SetReadDeadline(deadline)
+			_ = receiver.SetReadDeadline(deadline)
+			if err := sender.WriteMessage(websocket.BinaryMessage, payload[:len(payload)-1]); err != nil {
+				t.Fatal(err)
+			}
+			kind, received, err := receiver.ReadMessage()
+			if err != nil || kind != websocket.BinaryMessage || !bytes.Equal(received, payload[:len(payload)-1]) {
+				t.Fatalf("at limit: type %d, bytes %d, error %v", kind, len(received), err)
+			}
+			// The ingress may send the close before WriteMessage finishes.
+			_ = sender.WriteMessage(websocket.BinaryMessage, payload)
+			for _, conn := range []*websocket.Conn{sender, receiver} {
+				if _, _, err := conn.ReadMessage(); !websocket.IsCloseError(err, websocket.CloseMessageTooBig) {
+					t.Fatalf("over limit: expected close 1009, got %v", err)
+				}
+			}
+		})
+	}
 }
 
 func TestTunnelEndToEndActiveStreamOutlivesTimeout(t *testing.T) {

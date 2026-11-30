@@ -5,8 +5,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/koltyakov/expose/internal/bytebudget"
 	"github.com/koltyakov/expose/internal/tunnelproto"
+	"github.com/koltyakov/expose/internal/tunneltransport"
 )
+
+func newWSStream(slots int) *wsStream {
+	return tunneltransport.NewWSQueue(slots, new(bytebudget.Counter), new(bytebudget.Counter))
+}
 
 // TestWSPendingSendDoesNotBlockOtherStreams is the regression test for the
 // head-of-line stall: wsPendingSend used to hold wsMu for the whole duration
@@ -44,7 +50,7 @@ func TestWSPendingSendDoesNotBlockOtherStreams(t *testing.T) {
 		t.Fatal("unrelated stream operations blocked behind a stalled send")
 	}
 
-	stalled.close()
+	stalled.Close()
 	select {
 	case <-blocking:
 	case <-time.After(time.Second):
@@ -65,11 +71,11 @@ func TestWSStreamCloseRacesWithSend(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			stream.send(tunnelproto.Message{Kind: tunnelproto.KindWSData}, 10*time.Millisecond)
+			stream.Send(tunnelproto.Message{Kind: tunnelproto.KindWSData}, 10*time.Millisecond)
 		}()
 		go func() {
 			defer wg.Done()
-			stream.close()
+			stream.Close()
 		}()
 		wg.Wait()
 	}
@@ -81,15 +87,15 @@ func TestWSStreamCloseIsIdempotent(t *testing.T) {
 	t.Parallel()
 
 	stream := newWSStream(1)
-	stream.close()
-	stream.close()
+	stream.Close()
+	stream.Close()
 
 	select {
-	case <-stream.closed:
+	case <-stream.Done():
 	default:
 		t.Fatal("stream not marked closed")
 	}
-	if !stream.send(tunnelproto.Message{Kind: tunnelproto.KindWSData}, 0) {
+	if stream.Send(tunnelproto.Message{Kind: tunnelproto.KindWSData}, 0) != tunneltransport.WSEnqueued {
 		t.Fatal("send on a closed stream should report delivered, not backpressure")
 	}
 }
@@ -102,7 +108,7 @@ func TestCloseWSPendingWakesStalledSend(t *testing.T) {
 	sess := &session{wsPending: make(map[string]*wsStream)}
 	sess.wsPendingStore("stream-1", newWSStream(0))
 
-	sent := make(chan bool, 1)
+	sent := make(chan tunneltransport.WSQueueResult, 1)
 	go func() {
 		sent <- sess.wsPendingSend("stream-1", tunnelproto.Message{Kind: tunnelproto.KindWSData}, 5*time.Second)
 	}()

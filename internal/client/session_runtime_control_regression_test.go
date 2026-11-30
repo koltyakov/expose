@@ -44,8 +44,8 @@ func TestSessionControlsDoNotWaitForBlockedWriter(t *testing.T) {
 			if control == "overflow-close" {
 				conn, _, closeLocal := dialTestWebSocketPair(t)
 				defer closeLocal()
-				local := &localWebSocket{conn: conn, writes: make(chan localWSWrite, 1), done: make(chan struct{})}
-				local.writes <- localWSWrite{messageType: websocket.TextMessage, payload: []byte("queued")}
+				local := rt.newLocalWebSocket(conn, 1)
+				local.queue.Send(tunnelproto.Message{Kind: tunnelproto.KindWSData, WSData: &tunnelproto.WSData{MessageType: websocket.TextMessage, Data: []byte("queued")}}, 0)
 				rt.wsConns = map[string]*localWebSocket{"stalled": local}
 			}
 			handled := make(chan error, 1)

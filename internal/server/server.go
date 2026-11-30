@@ -17,6 +17,7 @@ import (
 
 	"log/slog"
 
+	"github.com/koltyakov/expose/internal/bytebudget"
 	"github.com/koltyakov/expose/internal/config"
 	"github.com/koltyakov/expose/internal/domain"
 	"github.com/koltyakov/expose/internal/publish"
@@ -137,6 +138,7 @@ type Server struct {
 	connectionsTotal     atomic.Int64
 	shutdownNanos        atomic.Int64
 	queuedResponses      byteBudget
+	queuedWebSockets     bytebudget.Counter
 	responseQueueRejects atomic.Int64
 
 	rejectionLogLimiter *rateLimiter
@@ -164,6 +166,8 @@ type hub struct {
 	wg       sync.WaitGroup
 }
 
+type wsStream = tunneltransport.WSQueue
+
 type session struct {
 	tunnelID         string
 	conn             *websocket.Conn
@@ -184,6 +188,7 @@ type session struct {
 	lastSeenUnixNano atomic.Int64
 	closing          atomic.Bool
 	queuedResponses  byteBudget
+	queuedWebSockets bytebudget.Counter
 }
 
 type sessionWriter interface {

@@ -112,10 +112,10 @@ func BenchmarkSessionWSPendingSendBuffered(b *testing.B) {
 
 	b.ReportAllocs()
 	for b.Loop() {
-		if ok := sess.wsPendingSend("stream-1", msg, 0); !ok {
+		if sess.wsPendingSend("stream-1", msg, 0) != tunneltransport.WSEnqueued {
 			b.Fatal("expected ws pending send to succeed")
 		}
-		<-stream.ch
+		stream.Release(<-stream.Messages())
 	}
 }
 

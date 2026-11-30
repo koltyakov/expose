@@ -1,7 +1,6 @@
 package server
 
 import (
-	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -9,6 +8,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/koltyakov/expose/internal/tunnelproto"
+	"github.com/koltyakov/expose/internal/tunneltransport"
 )
 
 func (s *Server) waitForPublicWSOpenAck(
@@ -22,11 +22,12 @@ func (s *Server) waitForPublicWSOpenAck(
 			return nil, 0, ""
 		case <-timer.C:
 			return nil, http.StatusGatewayTimeout, "upstream timeout"
-		case <-stream.closed:
+		case <-stream.Done():
 			return nil, http.StatusBadGateway, "tunnel closed"
-		case msg := <-stream.ch:
-			if msg.Kind == tunnelproto.KindWSOpenAck && msg.WSOpenAck != nil {
-				return msg.WSOpenAck, 0, ""
+		case msg := <-stream.Messages():
+			stream.Release(msg)
+			if msg.Ack != nil {
+				return msg.Ack, 0, ""
 			}
 		}
 	}
@@ -38,18 +39,15 @@ func (s *Server) startPublicWSReadRelay(
 	publicConn *websocket.Conn,
 	readDone chan<- struct{},
 ) {
+	publicConn.SetReadLimit(tunneltransport.SharedWSMessageLimit)
 	s.hub.wg.Go(func() {
 		defer close(readDone)
 		for {
 			msgType, payload, err := publicConn.ReadMessage()
 			if err != nil {
-				code, text := websocket.CloseNormalClosure, ""
-				if ce, ok := errors.AsType[*websocket.CloseError](err); ok {
-					code, text = ce.Code, ce.Text
-				}
 				_ = sess.writeJSON(tunnelproto.Message{
 					Kind:    tunnelproto.KindWSClose,
-					WSClose: &tunnelproto.WSClose{ID: streamID, Code: code, Text: text},
+					WSClose: tunneltransport.WSReadClose(streamID, err),
 				})
 				return
 			}
@@ -75,31 +73,10 @@ func (s *Server) startPublicWSWriteRelay(
 				return
 			case <-r.Context().Done():
 				return
-			case <-stream.closed:
+			case <-stream.Done():
 				return
-			case msg := <-stream.ch:
-				switch msg.Kind {
-				case tunnelproto.KindWSData:
-					if msg.WSData == nil {
-						continue
-					}
-					b, err := msg.WSData.Payload()
-					if err != nil {
-						continue
-					}
-					_ = publicConn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
-					if err := publicConn.WriteMessage(msg.WSData.MessageType, b); err != nil {
-						return
-					}
-				case tunnelproto.KindWSClose:
-					if msg.WSClose == nil {
-						return
-					}
-					_ = publicConn.WriteControl(
-						websocket.CloseMessage,
-						websocket.FormatCloseMessage(msg.WSClose.Code, msg.WSClose.Text),
-						time.Now().Add(5*time.Second),
-					)
+			case msg := <-stream.Messages():
+				if err := stream.WriteSocket(publicConn, msg, wsWriteTimeout); err != nil || msg.Kind == tunnelproto.KindWSClose {
 					return
 				}
 			}

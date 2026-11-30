@@ -482,31 +482,23 @@ func (s *Server) readLoop(sess *session) {
 			if msg.WSOpenAck == nil {
 				continue
 			}
-			if !sess.wsPendingSend(msg.WSOpenAck.ID, msg, wsControlDispatchWait) {
-				s.log.Debug("dropped websocket open ack due stalled stream consumer", "tunnel_id", sess.tunnelID, "stream_id", msg.WSOpenAck.ID)
+			if result := sess.wsPendingSend(msg.WSOpenAck.ID, msg, wsControlDispatchWait); result != tunneltransport.WSEnqueued {
+				s.abortQueuedWebSocket(sess, result.CloseMessage(msg.WSOpenAck.ID))
 			}
 		case tunnelproto.KindWSData:
 			if msg.WSData == nil {
 				continue
 			}
-			if !sess.wsPendingSend(msg.WSData.ID, msg, wsDataDispatchWait) {
-				s.log.Warn("closing websocket due stream backpressure", "tunnel_id", sess.tunnelID, "stream_id", msg.WSData.ID)
-				sess.wsPendingAbort(msg.WSData.ID)
-				_ = sess.writeJSONAsync(tunnelproto.Message{
-					Kind: tunnelproto.KindWSClose,
-					WSClose: &tunnelproto.WSClose{
-						ID:   msg.WSData.ID,
-						Code: websocket.ClosePolicyViolation,
-						Text: "stream consumer too slow",
-					},
-				})
+			if result := sess.wsPendingSend(msg.WSData.ID, msg, wsDataDispatchWait); result != tunneltransport.WSEnqueued {
+				s.abortQueuedWebSocket(sess, result.CloseMessage(msg.WSData.ID))
 			}
 		case tunnelproto.KindWSClose:
 			if msg.WSClose == nil {
 				continue
 			}
-			if !sess.wsPendingSend(msg.WSClose.ID, msg, wsControlDispatchWait) {
-				s.log.Debug("dropped websocket close signal due stalled stream consumer", "tunnel_id", sess.tunnelID, "stream_id", msg.WSClose.ID)
+			if result := sess.wsPendingSend(msg.WSClose.ID, msg, wsControlDispatchWait); result != tunneltransport.WSEnqueued {
+				s.log.Debug("could not queue websocket close", "reason", result.CloseMessage(msg.WSClose.ID).Text, "tunnel_id", sess.tunnelID, "stream_id", msg.WSClose.ID)
+				sess.wsPendingAbort(msg.WSClose.ID)
 			}
 		case tunnelproto.KindPing:
 			pong := tunnelproto.Message{Kind: tunnelproto.KindPong}
@@ -659,7 +651,7 @@ func (s *session) wsPendingStore(id string, stream *wsStream) {
 	s.wsMu.Unlock()
 }
 
-func (s *session) wsPendingSend(id string, msg tunnelproto.Message, wait time.Duration) bool {
+func (s *session) wsPendingSend(id string, msg tunnelproto.Message, wait time.Duration) tunneltransport.WSQueueResult {
 	// Resolve the stream under the lock, then release it before sending.
 	// Holding wsMu across a blocking send let one stalled consumer block
 	// wsPendingStore/Abort/closeWSPending for the full wait; because Go's
@@ -669,9 +661,18 @@ func (s *session) wsPendingSend(id string, msg tunnelproto.Message, wait time.Du
 	stream, ok := s.wsPending[id]
 	s.wsMu.RUnlock()
 	if !ok {
-		return true
+		return tunneltransport.WSEnqueued
 	}
-	return stream.send(msg, wait)
+	return stream.Send(msg, wait)
+}
+
+func (s *Server) abortQueuedWebSocket(sess *session, reason *tunnelproto.WSClose) {
+	s.log.Warn("closing websocket", "reason", reason.Text, "tunnel_id", sess.tunnelID, "stream_id", reason.ID)
+	sess.wsPendingAbort(reason.ID)
+	_ = sess.writeJSONAsync(tunnelproto.Message{
+		Kind:    tunnelproto.KindWSClose,
+		WSClose: reason,
+	})
 }
 
 func (s *session) wsPendingAbort(id string) {
@@ -682,7 +683,7 @@ func (s *session) wsPendingAbort(id string) {
 	}
 	s.wsMu.Unlock()
 	if ok {
-		stream.close()
+		stream.Close()
 	}
 }
 
@@ -694,7 +695,7 @@ func (s *session) wsPendingDelete(id string) {
 	}
 	s.wsMu.Unlock()
 	if ok {
-		stream.close()
+		stream.Close()
 	}
 }
 
@@ -707,7 +708,7 @@ func (s *session) closeWSPending() {
 	}
 	s.wsMu.Unlock()
 	for _, stream := range streams {
-		stream.close()
+		stream.Close()
 	}
 }
 

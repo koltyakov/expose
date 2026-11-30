@@ -14,6 +14,7 @@ import (
 	"github.com/koltyakov/expose/internal/serviceapi"
 	"github.com/koltyakov/expose/internal/timerpool"
 	"github.com/koltyakov/expose/internal/tunnelproto"
+	"github.com/koltyakov/expose/internal/tunneltransport"
 )
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
@@ -229,7 +230,7 @@ func (s *Server) handlePublicWebSocket(w http.ResponseWriter, r *http.Request, r
 	defer sess.releaseWebSocket()
 
 	streamID := s.nextWSStreamID()
-	stream := newWSStream(64)
+	stream := tunneltransport.NewWSQueue(64, &sess.queuedWebSockets, &s.queuedWebSockets)
 	sess.wsPendingStore(streamID, stream)
 	defer sess.wsPendingDelete(streamID)
 
@@ -296,7 +297,6 @@ func (s *Server) handlePublicWebSocket(w http.ResponseWriter, r *http.Request, r
 		_ = sess.writeJSON(tunnelproto.Message{Kind: tunnelproto.KindWSClose, WSClose: &tunnelproto.WSClose{ID: streamID, Code: websocket.CloseGoingAway, Text: "public upgrade failed"}})
 		return
 	}
-	publicConn.SetReadLimit(webSocketReadLimitFor(s.cfg))
 	defer func() {
 		_ = sess.writeJSON(tunnelproto.Message{Kind: tunnelproto.KindWSClose, WSClose: &tunnelproto.WSClose{ID: streamID, Code: websocket.CloseNormalClosure}})
 	}()

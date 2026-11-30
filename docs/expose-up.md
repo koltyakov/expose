@@ -22,6 +22,17 @@ Start routes from a custom file:
 expose up -f ./expose.yml
 ```
 
+Start all routes for one subdomain, or repeat `--only-host` to select several:
+
+```bash
+expose up --only-host app
+expose up --only-host app --only-host docs
+```
+
+Use the configured `subdomain`, not a route name. The whole file must be valid,
+but only selected hosts need their static directories present. An unknown host
+stops startup before any listeners or tunnels open. Without the flag, all hosts start.
+
 Create a config interactively:
 
 ```bash

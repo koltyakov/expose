@@ -10,6 +10,7 @@ import (
 
 	"github.com/koltyakov/expose/internal/domain"
 	"github.com/koltyakov/expose/internal/tunnelproto"
+	"github.com/koltyakov/expose/internal/tunneltransport"
 )
 
 type testContextKey string
@@ -415,16 +416,16 @@ func TestSessionWSPendingAbortOnlyClosesTarget(t *testing.T) {
 	sess.wsPendingAbort("first")
 
 	select {
-	case <-first.closed:
+	case <-first.Done():
 	default:
 		t.Fatal("aborted websocket stream remains open")
 	}
 	select {
-	case <-second.closed:
+	case <-second.Done():
 		t.Fatal("unrelated websocket stream was closed")
 	default:
 	}
-	if !sess.wsPendingSend("second", tunnelproto.Message{Kind: tunnelproto.KindPing}, 0) {
+	if sess.wsPendingSend("second", tunnelproto.Message{Kind: tunnelproto.KindPing}, 0) != tunneltransport.WSEnqueued {
 		t.Fatal("unrelated websocket channel was affected")
 	}
 }

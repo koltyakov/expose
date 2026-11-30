@@ -67,6 +67,10 @@ It remains useful for isolating server and codec costs, but excludes the real
 client's HTTP forwarding path. Do not treat its request cost as full user latency.
 Its checked-in measurements also refer to the commit and toolchain listed there.
 
+The [split-process Linux comparison](linux-download-benchmark.md) measures the
+production tunnel client and server separately, including CPU seconds per GiB,
+peak RSS, and first- and last-byte latency.
+
 ## Failure and network testing
 
 ```bash

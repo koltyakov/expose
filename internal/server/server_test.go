@@ -914,12 +914,13 @@ func TestSessionWSPendingSend(t *testing.T) {
 	sess := &session{wsPending: map[string]*wsStream{"stream-1": stream}}
 	msg := tunnelproto.Message{Kind: tunnelproto.KindWSData}
 
-	if ok := sess.wsPendingSend("stream-1", msg, 0); !ok {
+	if sess.wsPendingSend("stream-1", msg, 0) != tunneltransport.WSEnqueued {
 		t.Fatal("expected wsPendingSend to succeed for buffered channel")
 	}
 
 	select {
-	case got := <-stream.ch:
+	case got := <-stream.Messages():
+		stream.Release(got)
 		if got.Kind != tunnelproto.KindWSData {
 			t.Fatalf("expected ws data message, got %q", got.Kind)
 		}
@@ -932,8 +933,8 @@ func TestSessionWSPendingSendTimeout(t *testing.T) {
 	sess := &session{wsPending: map[string]*wsStream{"stream-1": newWSStream(0)}}
 
 	start := time.Now()
-	ok := sess.wsPendingSend("stream-1", tunnelproto.Message{Kind: tunnelproto.KindWSData}, 15*time.Millisecond)
-	if ok {
+	result := sess.wsPendingSend("stream-1", tunnelproto.Message{Kind: tunnelproto.KindWSData}, 15*time.Millisecond)
+	if result != tunneltransport.WSStreamFull {
 		t.Fatal("expected wsPendingSend to fail on timeout")
 	}
 	if elapsed := time.Since(start); elapsed < 10*time.Millisecond {

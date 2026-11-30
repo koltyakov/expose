@@ -50,6 +50,9 @@ func TestClientSessionRuntimeTracksWebSocketTraffic(t *testing.T) {
 	if got := recorder.inbound.Load(); got != int64(len("ping")) {
 		t.Fatalf("expected inbound bytes %d, got %d", len("ping"), got)
 	}
+	if got := rt.queuedWebSockets.Load(); got != 0 {
+		t.Fatalf("successful local socket write retained %d bytes", got)
+	}
 
 	tunnelClientConn, tunnelServerConn, closeTunnel := dialTestWebSocketPair(t)
 	defer closeTunnel()
@@ -184,6 +187,12 @@ func TestSlowLocalWebSocketHandshakeDoesNotBlockTunnelMessages(t *testing.T) {
 func TestOverflowingLocalWebSocketIsClosedWithoutBlocking(t *testing.T) {
 	t.Parallel()
 
+	t.Run("message count", func(t *testing.T) { testLocalWSOverflow(t, 2, []byte("x"), 3) })
+	t.Run("retained bytes", func(t *testing.T) { testLocalWSOverflow(t, 256, make([]byte, 1, 4<<20), 2) })
+}
+
+func testLocalWSOverflow(t *testing.T, slots int, payload []byte, count int) {
+	t.Helper()
 	tunnelClientConn, tunnelServerConn, closeTunnel := dialTestWebSocketPair(t)
 	defer closeTunnel()
 	localClientConn, _, closeLocal := dialTestWebSocketPair(t)
@@ -193,18 +202,21 @@ func TestOverflowingLocalWebSocketIsClosedWithoutBlocking(t *testing.T) {
 	rt.writer = tunneltransport.NewWebSocketWritePump(tunnelClientConn, time.Second, 8, 8)
 	defer rt.writer.Close()
 	// No writer goroutine drains this stream, as if its local consumer stalled.
-	stream := &localWebSocket{conn: localClientConn, writes: make(chan localWSWrite, 2), done: make(chan struct{})}
+	stream := rt.newLocalWebSocket(localClientConn, slots)
 	rt.wsConns = map[string]*localWebSocket{"ws_stalled": stream}
 
 	started := time.Now()
-	for range 3 {
-		rt.handleWSData(&tunnelproto.WSData{ID: "ws_stalled", MessageType: websocket.BinaryMessage, Data: []byte("x")})
+	for range count {
+		rt.handleWSData(&tunnelproto.WSData{ID: "ws_stalled", MessageType: websocket.BinaryMessage, Data: payload})
 	}
 	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
 		t.Fatalf("a stalled local consumer blocked the message loop for %v", elapsed)
 	}
 	if _, ok := rt.getWSConn("ws_stalled"); ok {
 		t.Fatal("overflowing stream was not closed")
+	}
+	if got := rt.queuedWebSockets.Load(); got != 0 {
+		t.Fatalf("discard retained %d bytes", got)
 	}
 	_ = tunnelServerConn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	var msg tunnelproto.Message

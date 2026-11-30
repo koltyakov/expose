@@ -82,6 +82,12 @@ A response body is sent inline with its headers only when it completes within 25
 
 Multiplexed streamed HTTP response-body queues also have retained-buffer budgets, defaulting to 16 MiB per tunnel and 128 MiB across the server. Accounting uses buffer capacity, not just payload length. A full queue or exhausted budget cancels only that request without blocking the shared reader. These limits do not cover inline responses, all process memory, WebSocket message queues, or QUIC's internal buffers. Dedicated HTTP/3 worker streams instead use transport flow control without these application response queues. Upstream applications remain responsible for their own upload limits. Registration and server-hosted publication uploads retain their separate size limits.
 
+Application WebSockets on shared tunnels accept text and binary messages up to **8 MiB minus 64 bytes** (8,388,544 payload bytes). Both the visitor and local-app ingress reject larger messages with WebSocket close code 1009 before forwarding. The 64 bytes cover one queue entry. If decoder slack or a shared frame ID would push an otherwise legal message over the socket budget, the queue copies just the payload.
+
+Queued and in-flight writes share limits of 8 MiB per socket, 16 MiB per tunnel, and 128 MiB across the server or across tunnel clients in one process. Each reservation includes retained capacity, retained strings and the 64-byte entry allowance. The count caps are 64 queued writes toward a visitor and 256 toward a local app.
+
+Within the aggregate limits, the last 64 KiB per tunnel and 512 KiB per process are available only to sockets whose total charge, including the new write, is at most 4 KiB. This lets small messages through when other sockets have filled the ordinary budget. If the applicable shared budget cannot admit a write, the relay aborts that stream and reports 1013 (try again later) to its tunnel peer. Only a per-socket queue overflow is reported as 1008 (slow consumer). HTTP budgets and dedicated HTTP/3 multistream WebSockets are unaffected.
+
 ## HTTP/3 Protocol Versions
 
 - `h3_compat`: single HTTP/3 stream carrying the same binary frame protocol used by WebSocket compatibility mode, wrapped in a length-prefixed stream record.

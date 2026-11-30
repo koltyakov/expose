@@ -3,6 +3,7 @@
 package tunnelproto
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -923,6 +924,11 @@ func decodeFrameParts(frameKind byte, id string, wsMsgType int, meta, payload []
 			},
 		}, nil
 	case frameKindWSData:
+		// WS data has no metadata. Do not retain an unused metadata prefix
+		// via a small payload slice while the socket writer is queued.
+		if len(meta) != 0 {
+			payload = bytes.Clone(payload)
+		}
 		return Message{
 			Kind: KindWSData,
 			WSData: &WSData{

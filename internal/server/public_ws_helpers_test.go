@@ -19,15 +19,15 @@ func TestWaitForPublicWSOpenAck(t *testing.T) {
 
 	srv := &Server{}
 	stream := newWSStream(2)
-	stream.ch <- tunnelproto.Message{Kind: tunnelproto.KindPing}
-	stream.ch <- tunnelproto.Message{
+	stream.Send(tunnelproto.Message{Kind: tunnelproto.KindPing}, 0)
+	stream.Send(tunnelproto.Message{
 		Kind: tunnelproto.KindWSOpenAck,
 		WSOpenAck: &tunnelproto.WSOpenAck{
 			ID:     "ws_1",
 			OK:     true,
 			Status: http.StatusSwitchingProtocols,
 		},
-	}
+	}, 0)
 
 	ack, status, message := srv.waitForPublicWSOpenAck(
 		httptest.NewRequest(http.MethodGet, "https://demo.example.com/ws", nil),
@@ -56,7 +56,7 @@ func TestWaitForPublicWSOpenAckErrors(t *testing.T) {
 	}
 
 	closedStream := newWSStream(1)
-	closedStream.close()
+	closedStream.Close()
 	_, status, message = srv.waitForPublicWSOpenAck(
 		httptest.NewRequest(http.MethodGet, "https://demo.example.com/ws", nil),
 		time.NewTimer(time.Second),
@@ -116,14 +116,14 @@ func TestStartPublicWSWriteRelayWritesDataAndClose(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "https://demo.example.com/ws", nil)
 
 	srv.startPublicWSWriteRelay(req, publicConn, stream, relayStop, writeDone)
-	stream.ch <- tunnelproto.Message{
+	stream.Send(tunnelproto.Message{
 		Kind: tunnelproto.KindWSData,
 		WSData: &tunnelproto.WSData{
 			ID:          "ws_1",
 			MessageType: websocket.TextMessage,
 			Data:        []byte("hello"),
 		},
-	}
+	}, 0)
 
 	if err := peerConn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatalf("SetReadDeadline() error = %v", err)
@@ -136,14 +136,14 @@ func TestStartPublicWSWriteRelayWritesDataAndClose(t *testing.T) {
 		t.Fatalf("ReadMessage() = (%d, %q)", msgType, payload)
 	}
 
-	stream.ch <- tunnelproto.Message{
+	stream.Send(tunnelproto.Message{
 		Kind: tunnelproto.KindWSClose,
 		WSClose: &tunnelproto.WSClose{
 			ID:   "ws_1",
 			Code: websocket.CloseNormalClosure,
 			Text: "bye",
 		},
-	}
+	}, 0)
 
 	select {
 	case <-writeDone:

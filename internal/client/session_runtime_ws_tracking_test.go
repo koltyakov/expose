@@ -63,9 +63,8 @@ func TestCloseWSConnsReleasesDashboardCount(t *testing.T) {
 	defer closeLocal()
 	open := &tunnelproto.WSOpen{ID: "ws_1", Path: "/ws"}
 	c.trackWSOpen(open.ID, open)
-	rt := &clientSessionRuntime{client: c, wsConns: map[string]*localWebSocket{
-		open.ID: {conn: conn, writes: make(chan localWSWrite, 1), done: make(chan struct{})},
-	}}
+	rt := &clientSessionRuntime{client: c}
+	rt.wsConns = map[string]*localWebSocket{open.ID: rt.newLocalWebSocket(conn, 1)}
 	rt.closeWSConns()
 	d.mu.Lock()
 	defer d.mu.Unlock()

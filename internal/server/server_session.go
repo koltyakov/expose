@@ -482,7 +482,7 @@ func (s *Server) readLoop(sess *session) {
 			if msg.WSOpenAck == nil {
 				continue
 			}
-			if result := sess.wsPendingSend(msg.WSOpenAck.ID, msg, wsControlDispatchWait); result != tunneltransport.WSEnqueued {
+			if result := sess.wsPendingSend(msg.WSOpenAck.ID, msg, 0); result != tunneltransport.WSEnqueued {
 				s.abortQueuedWebSocket(sess, result.CloseMessage(msg.WSOpenAck.ID))
 			}
 		case tunnelproto.KindWSData:
@@ -496,10 +496,7 @@ func (s *Server) readLoop(sess *session) {
 			if msg.WSClose == nil {
 				continue
 			}
-			if result := sess.wsPendingSend(msg.WSClose.ID, msg, wsControlDispatchWait); result != tunneltransport.WSEnqueued {
-				s.log.Debug("could not queue websocket close", "reason", result.CloseMessage(msg.WSClose.ID).Text, "tunnel_id", sess.tunnelID, "stream_id", msg.WSClose.ID)
-				sess.closePendingWS(msg.WSClose.ID, msg.WSClose)
-			}
+			sess.wsPendingSend(msg.WSClose.ID, msg, 0)
 		case tunnelproto.KindPing:
 			pong := tunnelproto.Message{Kind: tunnelproto.KindPong}
 			if s.cfg.WAFEnabled {
@@ -668,10 +665,6 @@ func (s *session) wsPendingSend(id string, msg tunnelproto.Message, wait time.Du
 
 func (s *Server) abortQueuedWebSocket(sess *session, reason *tunnelproto.WSClose) {
 	s.log.Warn("closing websocket", "reason", reason.Text, "tunnel_id", sess.tunnelID, "stream_id", reason.ID)
-	_ = sess.writeJSONAsync(tunnelproto.Message{
-		Kind:    tunnelproto.KindWSClose,
-		WSClose: reason,
-	})
 	sess.closePendingWS(reason.ID, reason)
 }
 

@@ -231,7 +231,6 @@ const (
 	preAuthBurstLimit           = 30.0
 	wafAuditQueueSize           = 2048
 	wsDataDispatchWait          = 0
-	wsControlDispatchWait       = 2 * time.Second
 	defaultWAFCounterRetention  = time.Hour
 	wsWriteControlQueueSize     = 64
 	wsWriteDataQueueSize        = 128

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"io"
 	"sync"
 	"testing"
@@ -17,13 +18,14 @@ type blockedControlTestStream struct {
 	release   chan struct{}
 	once      sync.Once
 	closeOnce sync.Once
+	written   bytes.Buffer // read only after the pump has stopped
 }
 
 func (s *blockedControlTestStream) Read([]byte) (int, error) { return 0, io.EOF }
 func (s *blockedControlTestStream) Write(p []byte) (int, error) {
 	s.once.Do(func() { close(s.started) })
 	<-s.release
-	return len(p), nil
+	return s.written.Write(p)
 }
 func (s *blockedControlTestStream) Close() error {
 	s.closeOnce.Do(func() { close(s.release) })
@@ -42,6 +44,9 @@ func TestSessionControlsDoNotWaitForBlockedWriter(t *testing.T) {
 			<-stream.started
 			rt := &clientSessionRuntime{client: &Client{}, ctx: t.Context(), writer: writer}
 			if control == "overflow-close" {
+				if err := writer.WriteJSONAsync(tunnelproto.Message{Kind: tunnelproto.KindPong}); err != nil {
+					t.Fatal(err)
+				}
 				conn, _, closeLocal := dialTestWebSocketPair(t)
 				defer closeLocal()
 				local := rt.newLocalWebSocket(conn, 1)
@@ -78,6 +83,19 @@ func TestSessionControlsDoNotWaitForBlockedWriter(t *testing.T) {
 			_ = stream.Close()
 			if err := <-firstDone; err != nil {
 				t.Fatal(err)
+			}
+			if control == "overflow-close" {
+				rt.requestWG.Wait()
+				writer.Close()
+				for _, kind := range []string{tunnelproto.KindPing, tunnelproto.KindPong, tunnelproto.KindWSClose} {
+					var msg tunnelproto.Message
+					if err := tunnelproto.ReadStreamMessage(&stream.written, 1<<20, &msg); err != nil || msg.Kind != kind {
+						t.Fatalf("expected %s after writer resumed, got %s: %v", kind, msg.Kind, err)
+					}
+					if kind == tunnelproto.KindWSClose && (msg.WSClose.ID != "stalled" || msg.WSClose.Code != websocket.ClosePolicyViolation) {
+						t.Fatalf("wrong terminal close: %+v", msg.WSClose)
+					}
+				}
 			}
 		})
 	}

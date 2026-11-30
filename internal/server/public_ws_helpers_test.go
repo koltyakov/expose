@@ -171,12 +171,12 @@ func TestStartPublicWSWriteRelayWritesDataAndClose(t *testing.T) {
 	defer closeServerWebSocketPair(publicConn, peerConn)
 
 	srv := &Server{hub: &hub{}}
-	stream := newWSStream(2)
+	stream := newWSStream(1)
+	defer stream.Close()
 	relayStop := make(chan struct{})
 	writeDone := make(chan struct{})
 	req := httptest.NewRequest(http.MethodGet, "https://demo.example.com/ws", nil)
 
-	srv.startPublicWSWriteRelay(req, publicConn, stream, relayStop, writeDone)
 	stream.Send(tunnelproto.Message{
 		Kind: tunnelproto.KindWSData,
 		WSData: &tunnelproto.WSData{
@@ -185,6 +185,11 @@ func TestStartPublicWSWriteRelayWritesDataAndClose(t *testing.T) {
 			Data:        []byte("hello"),
 		},
 	}, 0)
+	stream.Send(tunnelproto.Message{
+		Kind:    tunnelproto.KindWSClose,
+		WSClose: &tunnelproto.WSClose{ID: "ws_1", Code: websocket.CloseNormalClosure, Text: "bye"},
+	}, 0)
+	srv.startPublicWSWriteRelay(req, publicConn, stream, relayStop, writeDone)
 
 	if err := peerConn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatalf("SetReadDeadline() error = %v", err)
@@ -197,14 +202,10 @@ func TestStartPublicWSWriteRelayWritesDataAndClose(t *testing.T) {
 		t.Fatalf("ReadMessage() = (%d, %q)", msgType, payload)
 	}
 
-	stream.Send(tunnelproto.Message{
-		Kind: tunnelproto.KindWSClose,
-		WSClose: &tunnelproto.WSClose{
-			ID:   "ws_1",
-			Code: websocket.CloseNormalClosure,
-			Text: "bye",
-		},
-	}, 0)
+	_, _, err = peerConn.ReadMessage()
+	if closeErr, ok := err.(*websocket.CloseError); !ok || closeErr.Code != websocket.CloseNormalClosure || closeErr.Text != "bye" {
+		t.Fatalf("expected close after final data, got %v", err)
+	}
 
 	select {
 	case <-writeDone:
@@ -213,7 +214,7 @@ func TestStartPublicWSWriteRelayWritesDataAndClose(t *testing.T) {
 	}
 }
 
-func TestStartPublicWSReadRelayWritesWSFramesAndClose(t *testing.T) {
+func TestStartPublicWSReadRelayWritesDataAndReturnsCloseReason(t *testing.T) {
 	t.Parallel()
 
 	publicConn, peerConn := newServerWebSocketPair(t)
@@ -228,7 +229,7 @@ func TestStartPublicWSReadRelayWritesWSFramesAndClose(t *testing.T) {
 	}
 	defer sess.writer.Close()
 
-	readDone := make(chan struct{})
+	readDone := make(chan *tunnelproto.WSClose, 1)
 	srv.startPublicWSReadRelay("ws_1", sess, publicConn, readDone)
 
 	if err := peerConn.WriteMessage(websocket.TextMessage, []byte("hello")); err != nil {
@@ -258,23 +259,12 @@ func TestStartPublicWSReadRelayWritesWSFramesAndClose(t *testing.T) {
 	}
 
 	select {
-	case <-readDone:
+	case reason := <-readDone:
+		if reason == nil || reason.ID != "ws_1" || reason.Code != websocket.CloseGoingAway || reason.Text != "closing" {
+			t.Fatalf("unexpected close reason: %+v", reason)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for read relay to stop")
-	}
-
-	if err := writerPeer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-		t.Fatalf("SetReadDeadline() error = %v", err)
-	}
-	var second tunnelproto.Message
-	if err := tunnelproto.ReadWSMessage(writerPeer, &second); err != nil {
-		t.Fatalf("ReadWSMessage(second) error = %v", err)
-	}
-	if second.Kind != tunnelproto.KindWSClose || second.WSClose == nil || second.WSClose.Code != websocket.CloseGoingAway {
-		t.Fatalf("unexpected close message: %+v", second)
-	}
-	if !strings.Contains(second.WSClose.Text, "closing") {
-		t.Fatalf("close text = %q, want substring %q", second.WSClose.Text, "closing")
 	}
 }
 

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -26,7 +27,8 @@ func TestClientSessionRuntimeTracksWebSocketTraffic(t *testing.T) {
 	rt := &clientSessionRuntime{
 		client: &Client{trafficSink: recorder},
 	}
-	if !rt.setWSConn("ws_traffic", localClientConn) {
+	stream := rt.setWSConn("ws_traffic", localClientConn)
+	if stream == nil {
 		t.Fatal("register local websocket")
 	}
 
@@ -59,7 +61,7 @@ func TestClientSessionRuntimeTracksWebSocketTraffic(t *testing.T) {
 
 	rt.writer = tunneltransport.NewWebSocketWritePump(tunnelClientConn, time.Second, 8, 8)
 	defer rt.writer.Close()
-	rt.startLocalWSReader("ws_traffic", localClientConn)
+	rt.startLocalWSReader("ws_traffic", stream)
 
 	if err := localServerConn.WriteMessage(websocket.TextMessage, []byte("pong")); err != nil {
 		t.Fatalf("write local websocket response: %v", err)
@@ -158,7 +160,7 @@ func TestSlowLocalWebSocketHandshakeDoesNotBlockTunnelMessages(t *testing.T) {
 		rt.writer.Close()
 		rt.closeWSConns()
 	}()
-	if !rt.setWSConn("ws_existing", localClientConn) {
+	if rt.setWSConn("ws_existing", localClientConn) == nil {
 		t.Fatal("register local websocket")
 	}
 
@@ -199,10 +201,11 @@ func TestLocalWSQueueRejectionClosesAppAndTunnelPeer(t *testing.T) {
 	rt := &clientSessionRuntime{client: &Client{}, writer: tunneltransport.NewWebSocketWritePump(control, time.Second, 8, 8)}
 	defer rt.writer.Close()
 	const id = "ws_busy"
-	if !rt.setWSConn(id, conn) {
+	stream := rt.setWSConn(id, conn)
+	if stream == nil {
 		t.Fatal("failed to register local socket")
 	}
-	rt.startLocalWSReader(id, conn)
+	rt.startLocalWSReader(id, stream)
 	defer func() { rt.closeWSConns(); rt.requestWG.Wait() }()
 	rt.queuedWebSockets.Store(16 << 20)
 	rt.handleWSData(&tunnelproto.WSData{ID: id, MessageType: websocket.TextMessage, Data: []byte("rejected")})
@@ -215,6 +218,36 @@ func TestLocalWSQueueRejectionClosesAppAndTunnelPeer(t *testing.T) {
 	var msg tunnelproto.Message
 	if err := tunnelproto.ReadWSMessage(peer, &msg); err != nil || msg.WSClose == nil || msg.WSClose.Code != websocket.CloseTryAgainLater || msg.WSClose.ID != id {
 		t.Fatalf("tunnel peer close: %+v, error %v", msg.WSClose, err)
+	}
+}
+
+func TestLocalWSNormalCloseFollowsAcceptedFinalMessage(t *testing.T) {
+	conn, app, cleanup := dialTestWebSocketPair(t)
+	defer cleanup()
+	rt := &clientSessionRuntime{client: &Client{}}
+	const id = "ws_final"
+	// Hold the writer until both tunnel messages have arrived. The last
+	// payload occupies every data slot and every byte of the socket budget.
+	stream := rt.newLocalWebSocket(conn, 1)
+	rt.wsConns = map[string]*localWebSocket{id: stream}
+	defer func() { rt.closeWSConns(); rt.requestWG.Wait() }()
+	payload := bytes.Repeat([]byte("a"), tunneltransport.SharedWSMessageLimit)
+	rt.handleWSData(&tunnelproto.WSData{ID: id, MessageType: websocket.BinaryMessage, Data: payload})
+	rt.handleWSClose(&tunnelproto.WSClose{ID: id, Code: websocket.CloseNormalClosure, Text: "finished"})
+	rt.handleWSClose(&tunnelproto.WSClose{ID: id, Code: websocket.CloseGoingAway})
+	rt.handleWSData(&tunnelproto.WSData{ID: id, MessageType: websocket.TextMessage, Data: []byte("late")})
+	rt.requestWG.Go(func() { rt.runLocalWSWriter(id, stream) })
+	_ = app.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if kind, b, err := app.ReadMessage(); err != nil || kind != websocket.BinaryMessage || !bytes.Equal(b, payload) {
+		t.Fatalf("final data: type %d, %d bytes, error %v", kind, len(b), err)
+	}
+	_, _, err := app.ReadMessage()
+	if closeErr, ok := err.(*websocket.CloseError); !ok || closeErr.Code != websocket.CloseNormalClosure || closeErr.Text != "finished" {
+		t.Fatalf("expected original ordered close, got %v", err)
+	}
+	rt.requestWG.Wait()
+	if held := rt.queuedWebSockets.Load(); held != 0 {
+		t.Fatalf("terminal close retained %d bytes", held)
 	}
 }
 

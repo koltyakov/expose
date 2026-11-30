@@ -2,6 +2,7 @@ package tunneltransport
 
 import (
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -70,7 +71,10 @@ func WSReadClose(id string, err error) *tunnelproto.WSClose {
 type WSQueue struct {
 	messages        chan WSWrite
 	done            chan struct{}
-	closeFrame      []byte // immutable after done closes
+	abortReason     *tunnelproto.WSClose // immutable after done closes
+	sealed          chan struct{}
+	sealOnce        sync.Once
+	orderedFrame    []byte // published by closing messages, after the last accepted write
 	once            sync.Once
 	senders         sync.RWMutex
 	held            bytebudget.Counter
@@ -78,7 +82,7 @@ type WSQueue struct {
 }
 
 func NewWSQueue(slots int, tunnel, process *bytebudget.Counter) *WSQueue {
-	return &WSQueue{messages: make(chan WSWrite, slots), done: make(chan struct{}), tunnel: tunnel, process: process}
+	return &WSQueue{messages: make(chan WSWrite, slots), done: make(chan struct{}), sealed: make(chan struct{}), tunnel: tunnel, process: process}
 }
 
 func (q *WSQueue) Messages() <-chan WSWrite { return q.messages }
@@ -88,7 +92,6 @@ func (q *WSQueue) Done() <-chan struct{}    { return q.done }
 type WSWrite struct {
 	Kind        string
 	Ack         *tunnelproto.WSOpenAck
-	Close       *tunnelproto.WSClose
 	MessageType int
 	Data        []byte
 	charge      int64
@@ -113,11 +116,6 @@ func queuedWSWrite(msg tunnelproto.Message) (WSWrite, bool) {
 				copy(w.Data, payload)
 				w.charge = int64(len(w.Data)) + wsEntryBytes
 			}
-		}
-	case tunnelproto.KindWSClose:
-		if c := msg.WSClose; c != nil {
-			w.Close = c
-			w.charge += int64(len(c.ID) + len(c.Text))
 		}
 	case tunnelproto.KindWSOpenAck:
 		if a := msg.WSOpenAck; a != nil {
@@ -161,10 +159,26 @@ func (q *WSQueue) Release(w WSWrite) {
 // Send identifies the limit that rejected a write. Closed streams and
 // malformed legacy data are discarded.
 func (q *WSQueue) Send(msg tunnelproto.Message, wait time.Duration) WSQueueResult {
+	if msg.Kind == tunnelproto.KindWSClose {
+		if reason := msg.WSClose; reason != nil {
+			q.sealOnce.Do(func() {
+				// Wake any waiting sender, then publish the reserved close slot
+				// as EOF. Channel receivers see EOF only after all buffered data.
+				close(q.sealed)
+				q.senders.Lock()
+				defer q.senders.Unlock()
+				q.orderedFrame = websocket.FormatCloseMessage(reason.Code, closeText(reason))
+				close(q.messages)
+			})
+		}
+		return WSEnqueued
+	}
 	q.senders.RLock()
 	defer q.senders.RUnlock()
 	select {
 	case <-q.done:
+		return WSEnqueued
+	case <-q.sealed:
 		return WSEnqueued
 	default:
 	}
@@ -192,6 +206,9 @@ func (q *WSQueue) Send(msg tunnelproto.Message, wait time.Duration) WSQueueResul
 		case <-q.done:
 			q.Release(w)
 			return WSEnqueued
+		case <-q.sealed:
+			q.Release(w)
+			return WSEnqueued
 		case <-timer.C:
 		}
 	}
@@ -210,20 +227,17 @@ func (q *WSQueue) Close() {
 func (q *WSQueue) CloseWithReason(reason *tunnelproto.WSClose) {
 	q.once.Do(func() {
 		if reason != nil {
-			// A control frame has at most 125 bytes, including the close code.
-			// Don't retain the peer's stream ID or an oversized reason string.
-			text := reason.Text
-			if len(text) > 123 {
-				text = ""
-			}
-			q.closeFrame = websocket.FormatCloseMessage(reason.Code, text)
+			q.abortReason = &tunnelproto.WSClose{Code: reason.Code, Text: strings.Clone(closeText(reason))}
 		}
 		close(q.done)
 		q.senders.Lock()
 		defer q.senders.Unlock()
 		for {
 			select {
-			case w := <-q.messages:
+			case w, ok := <-q.messages:
+				if !ok {
+					return
+				}
 				q.Release(w)
 			default:
 				return
@@ -232,15 +246,36 @@ func (q *WSQueue) CloseWithReason(reason *tunnelproto.WSClose) {
 	})
 }
 
+// A control frame has at most 125 bytes, including the close code.
+func closeText(reason *tunnelproto.WSClose) string {
+	if len(reason.Text) > 123 {
+		return ""
+	}
+	return reason.Text
+}
+
+// Rejection reports the reason published by CloseWithReason, if any.
+func (q *WSQueue) Rejection(id string) *tunnelproto.WSClose {
+	select {
+	case <-q.done:
+		if reason := q.abortReason; reason != nil {
+			return &tunnelproto.WSClose{ID: id, Code: reason.Code, Text: reason.Text}
+		}
+	default:
+	}
+	return nil
+}
+
+// WriteOrderedClose is called by the socket writer after it receives EOF on Messages.
+func (q *WSQueue) WriteOrderedClose(conn wsSocketWriter) {
+	_ = conn.WriteControl(websocket.CloseMessage, q.orderedFrame, time.Now().Add(5*time.Second))
+}
+
 // WriteTerminalClose runs on socket teardown, outside the shared tunnel
 // reader. WriteControl can run alongside an in-flight socket write.
 func (q *WSQueue) WriteTerminalClose(conn *websocket.Conn) {
-	select {
-	case <-q.done:
-		if q.closeFrame != nil {
-			_ = conn.WriteControl(websocket.CloseMessage, q.closeFrame, time.Now().Add(time.Second))
-		}
-	default:
+	if reason := q.Rejection(""); reason != nil {
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(reason.Code, reason.Text), time.Now().Add(time.Second))
 	}
 }
 
@@ -252,10 +287,7 @@ type wsSocketWriter interface {
 
 func (q *WSQueue) WriteSocket(conn wsSocketWriter, w WSWrite, timeout time.Duration) error {
 	defer q.Release(w)
-	switch {
-	case w.Close != nil:
-		return conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(w.Close.Code, w.Close.Text), time.Now().Add(5*time.Second))
-	case w.Kind == tunnelproto.KindWSData:
+	if w.Kind == tunnelproto.KindWSData {
 		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
 		return conn.WriteMessage(w.MessageType, w.Data)
 	}

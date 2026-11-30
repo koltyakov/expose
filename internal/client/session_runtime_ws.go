@@ -30,12 +30,12 @@ type localWebSocket struct {
 // setWSConn registers an opened local websocket and starts its writer. It
 // rejects duplicate stream IDs and new streams during shutdown. On rejection
 // the caller still owns streamConn.
-func (rt *clientSessionRuntime) setWSConn(id string, streamConn *websocket.Conn) bool {
+func (rt *clientSessionRuntime) setWSConn(id string, streamConn *websocket.Conn) *localWebSocket {
 	stream := rt.newLocalWebSocket(streamConn, localWSWriteQueueSize)
 	rt.wsMu.Lock()
 	if rt.wsClosed || rt.wsConns[id] != nil {
 		rt.wsMu.Unlock()
-		return false
+		return nil
 	}
 	if rt.wsConns == nil {
 		rt.wsConns = make(map[string]*localWebSocket)
@@ -43,7 +43,7 @@ func (rt *clientSessionRuntime) setWSConn(id string, streamConn *websocket.Conn)
 	rt.wsConns[id] = stream
 	rt.wsMu.Unlock()
 	rt.requestWG.Go(func() { rt.runLocalWSWriter(id, stream) })
-	return true
+	return stream
 }
 
 func (rt *clientSessionRuntime) getWSConn(id string) (*localWebSocket, bool) {
@@ -72,6 +72,9 @@ func (rt *clientSessionRuntime) closeLocalWS(id string, conn *websocket.Conn, re
 			<-stream.queue.Done()
 			stream.queue.WriteTerminalClose(conn)
 			_ = conn.Close()
+			// The socket owner can wait for control capacity. A failed write
+			// closes the transport, so the peer cannot retain this stream.
+			_ = rt.writeJSON(tunnelproto.Message{Kind: tunnelproto.KindWSClose, WSClose: reason})
 		})
 	}
 	rt.wsMu.Unlock()
@@ -104,8 +107,13 @@ func (rt *clientSessionRuntime) runLocalWSWriter(streamID string, stream *localW
 		select {
 		case <-stream.queue.Done():
 			return
-		case write := <-stream.queue.Messages():
-			if err := stream.queue.WriteSocket(stream.conn, write, clientWSWriteTimeout); err != nil || write.Close != nil {
+		case write, ok := <-stream.queue.Messages():
+			if !ok {
+				stream.queue.WriteOrderedClose(stream.conn)
+				rt.deleteWSConn(streamID, stream.conn)
+				return
+			}
+			if err := stream.queue.WriteSocket(stream.conn, write, clientWSWriteTimeout); err != nil {
 				rt.deleteWSConn(streamID, stream.conn)
 				return
 			}
@@ -114,7 +122,8 @@ func (rt *clientSessionRuntime) runLocalWSWriter(streamID string, stream *localW
 	}
 }
 
-func (rt *clientSessionRuntime) startLocalWSReader(streamID string, streamConn *websocket.Conn) {
+func (rt *clientSessionRuntime) startLocalWSReader(streamID string, stream *localWebSocket) {
+	streamConn := stream.conn
 	streamConn.SetReadLimit(tunneltransport.SharedWSMessageLimit)
 	rt.requestWG.Go(func() {
 		defer rt.deleteWSConn(streamID, streamConn)
@@ -122,6 +131,9 @@ func (rt *clientSessionRuntime) startLocalWSReader(streamID string, streamConn *
 		for {
 			msgType, payload, err := streamConn.ReadMessage()
 			if err != nil {
+				if stream.queue.Rejection(streamID) != nil {
+					return // rejection teardown owns the peer notification
+				}
 				_ = rt.writeJSON(tunnelproto.Message{
 					Kind:    tunnelproto.KindWSClose,
 					WSClose: tunneltransport.WSReadClose(streamID, err),
@@ -161,7 +173,8 @@ func (rt *clientSessionRuntime) handleWSOpen(open *tunnelproto.WSOpen) {
 		return
 	}
 
-	if !rt.setWSConn(streamID, upstreamConn) {
+	stream := rt.setWSConn(streamID, upstreamConn)
+	if stream == nil {
 		_ = upstreamConn.Close()
 		return
 	}
@@ -182,7 +195,7 @@ func (rt *clientSessionRuntime) handleWSOpen(open *tunnelproto.WSOpen) {
 		return
 	}
 
-	rt.startLocalWSReader(streamID, upstreamConn)
+	rt.startLocalWSReader(streamID, stream)
 }
 
 func (rt *clientSessionRuntime) handleWSData(data *tunnelproto.WSData) {
@@ -194,12 +207,7 @@ func (rt *clientSessionRuntime) handleWSData(data *tunnelproto.WSData) {
 		return
 	}
 	if result := stream.queue.Send(tunnelproto.Message{Kind: tunnelproto.KindWSData, WSData: data}, 0); result != tunneltransport.WSEnqueued {
-		reason := result.CloseMessage(data.ID)
-		_ = rt.writeJSONAsync(tunnelproto.Message{
-			Kind:    tunnelproto.KindWSClose,
-			WSClose: reason,
-		})
-		rt.closeLocalWS(data.ID, stream.conn, reason)
+		rt.closeLocalWS(data.ID, stream.conn, result.CloseMessage(data.ID))
 	}
 }
 
@@ -211,7 +219,5 @@ func (rt *clientSessionRuntime) handleWSClose(closeMsg *tunnelproto.WSClose) {
 	if !ok {
 		return
 	}
-	if stream.queue.Send(tunnelproto.Message{Kind: tunnelproto.KindWSClose, WSClose: closeMsg}, 0) != tunneltransport.WSEnqueued {
-		rt.closeLocalWS(closeMsg.ID, stream.conn, closeMsg)
-	}
+	stream.queue.Send(tunnelproto.Message{Kind: tunnelproto.KindWSClose, WSClose: closeMsg}, 0)
 }

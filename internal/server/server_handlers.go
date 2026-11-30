@@ -232,7 +232,19 @@ func (s *Server) handlePublicWebSocket(w http.ResponseWriter, r *http.Request, r
 	streamID := s.nextWSStreamID()
 	stream := tunneltransport.NewWSQueue(64, &sess.queuedWebSockets, &s.queuedWebSockets)
 	sess.wsPendingStore(streamID, stream)
-	defer sess.closePendingWS(streamID, nil)
+	var peerClose *tunnelproto.WSClose
+	defer func() {
+		sess.closePendingWS(streamID, nil)
+		// A rejection can precede the open ack. This handler owns reliable
+		// close delivery in that case too, without tying up the shared reader.
+		<-stream.Done() // a concurrent remover may still be publishing its reason
+		if rejection := stream.Rejection(streamID); rejection != nil {
+			peerClose = rejection
+		}
+		if peerClose != nil {
+			_ = sess.writeJSON(tunnelproto.Message{Kind: tunnelproto.KindWSClose, WSClose: peerClose})
+		}
+	}()
 
 	headers := tunnelproto.ShallowCloneHeaders(r.Header)
 	netutil.RemoveHopByHopHeadersPreserveUpgrade(headers)
@@ -267,7 +279,7 @@ func (s *Server) handlePublicWebSocket(w http.ResponseWriter, r *http.Request, r
 	defer stopTimer()
 
 	ack, status, msg := s.waitForPublicWSOpenAck(r, timer, stream)
-	if status != 0 {
+	if ack == nil {
 		if msg != "" {
 			http.Error(w, msg, status)
 		}
@@ -294,17 +306,15 @@ func (s *Server) handlePublicWebSocket(w http.ResponseWriter, r *http.Request, r
 	}
 	publicConn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		_ = sess.writeJSON(tunnelproto.Message{Kind: tunnelproto.KindWSClose, WSClose: &tunnelproto.WSClose{ID: streamID, Code: websocket.CloseGoingAway, Text: "public upgrade failed"}})
+		peerClose = &tunnelproto.WSClose{ID: streamID, Code: websocket.CloseGoingAway, Text: "public upgrade failed"}
 		return
 	}
-	defer func() {
-		_ = sess.writeJSON(tunnelproto.Message{Kind: tunnelproto.KindWSClose, WSClose: &tunnelproto.WSClose{ID: streamID, Code: websocket.CloseNormalClosure}})
-	}()
+	peerClose = &tunnelproto.WSClose{ID: streamID, Code: websocket.CloseNormalClosure}
 	defer func() { _ = publicConn.Close() }()
 
 	s.queueDomainTouch(route.Domain.ID)
 
-	readDone := make(chan struct{})
+	readDone := make(chan *tunnelproto.WSClose, 1)
 	writeDone := make(chan struct{})
 	relayStop := make(chan struct{})
 	defer close(relayStop)
@@ -314,7 +324,10 @@ func (s *Server) handlePublicWebSocket(w http.ResponseWriter, r *http.Request, r
 
 	select {
 	case <-r.Context().Done():
-	case <-readDone:
+	case reason := <-readDone:
+		if reason != nil {
+			peerClose = reason
+		}
 	case <-writeDone:
 	case <-stream.Done():
 	}

@@ -1,10 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,7 +16,9 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/koltyakov/expose/internal/config"
+	"github.com/koltyakov/expose/internal/domain"
 	"github.com/koltyakov/expose/internal/tunnelproto"
+	"github.com/koltyakov/expose/internal/tunneltransport"
 )
 
 type blockedRegressionSessionWriter struct {
@@ -55,6 +59,75 @@ func TestSessionOverflowCloseDoesNotBlockResponseDispatch(t *testing.T) {
 	t.Run("retained bytes", func(t *testing.T) { testWSOverflowDispatch(t, 64, make([]byte, 1, 4<<20)) })
 }
 
+func TestRejectedWSOpenAckClosesPeerWithFullControlQueue(t *testing.T) {
+	srv := New(config.ServerConfig{RequestTimeout: 5 * time.Second}, nil, slog.New(slog.DiscardHandler), "test")
+	wire, peer := net.Pipe()
+	writer := tunneltransport.NewStreamWritePump(wire, 5*time.Second, 1, 1, func() { _ = wire.Close() })
+	transport := &regressionMessageTransport{msgs: make(chan tunnelproto.Message, 2), closed: make(chan struct{})}
+	fast := newPendingRequest()
+	sess := &session{writer: writer, transport: transport, pending: map[string]*pendingRequest{"http": fast}, wsPending: make(map[string]*wsStream)}
+	sess.pendingCount.Store(1)
+	var wg sync.WaitGroup
+	wg.Go(func() { srv.readLoop(sess) })
+	response := httptest.NewRecorder()
+	wg.Go(func() {
+		srv.handlePublicWebSocket(response, httptest.NewRequest("GET", "/ws", nil), domain.TunnelRoute{}, sess)
+	})
+	t.Cleanup(func() {
+		_ = peer.Close()
+		_ = transport.Close()
+		wg.Wait()
+	})
+	_ = peer.SetReadDeadline(time.Now().Add(5 * time.Second))
+	read := func(r io.Reader) tunnelproto.Message {
+		t.Helper()
+		var msg tunnelproto.Message
+		if err := tunnelproto.ReadStreamMessage(r, 1<<20, &msg); err != nil {
+			t.Fatal(err)
+		}
+		return msg
+	}
+	open := read(peer).WSOpen
+	if open == nil {
+		t.Fatal("missing websocket open")
+	}
+	// Stop the pump mid-frame, then occupy its only remaining control slot.
+	ping := tunnelproto.Message{Kind: tunnelproto.KindPing}
+	if err := writer.WriteJSONAsync(ping); err != nil {
+		t.Fatal(err)
+	}
+	var first [1]byte
+	if _, err := io.ReadFull(peer, first[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.WriteJSONAsync(ping); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.WriteJSONAsync(ping); err != tunneltransport.ErrWritePumpBackpressure {
+		t.Fatalf("control queue not saturated: %v", err)
+	}
+	sess.queuedWebSockets.Store(16 << 20)
+	transport.msgs <- tunnelproto.Message{Kind: tunnelproto.KindWSOpenAck, WSOpenAck: &tunnelproto.WSOpenAck{ID: open.ID, OK: true}}
+	transport.msgs <- tunnelproto.Message{Kind: tunnelproto.KindResponse, Response: &tunnelproto.HTTPResponse{ID: "http", Status: 200}}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, ok := fast.waitHeader(ctx); !ok {
+		t.Fatal("rejected open ack stalled unrelated response")
+	}
+	r := io.MultiReader(bytes.NewReader(first[:]), peer)
+	if read(r).Kind != tunnelproto.KindPing || read(r).Kind != tunnelproto.KindPing {
+		t.Fatal("lost queued controls")
+	}
+	if closeMsg := read(r).WSClose; closeMsg == nil || closeMsg.ID != open.ID || closeMsg.Code != websocket.CloseTryAgainLater {
+		t.Fatalf("upstream socket did not receive its rejection: %+v", closeMsg)
+	}
+	_ = transport.Close()
+	wg.Wait()
+	if response.Code != http.StatusBadGateway {
+		t.Fatalf("upgrade status = %d", response.Code)
+	}
+}
+
 func testWSOverflowDispatch(t *testing.T, slots int, chunk []byte) {
 	t.Helper()
 	writer := &blockedRegressionSessionWriter{release: make(chan struct{}), async: make(chan tunnelproto.Message, 2)}
@@ -83,13 +156,8 @@ func testWSOverflowDispatch(t *testing.T, slots int, chunk []byte) {
 	if _, ok := pending.waitHeader(ctx); !ok {
 		t.Fatal("HTTP response dispatch blocked behind overflow close")
 	}
-	select {
-	case msg := <-writer.async:
-		if msg.Kind != tunnelproto.KindWSClose {
-			t.Fatalf("unexpected async control %q", msg.Kind)
-		}
-	default:
-		t.Fatal("overflow close was not queued asynchronously")
+	if reason := ws.Rejection("stalled"); reason == nil || reason.Code != websocket.ClosePolicyViolation {
+		t.Fatalf("socket owner did not receive overflow close: %+v", reason)
 	}
 }
 

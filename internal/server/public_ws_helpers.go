@@ -24,7 +24,10 @@ func (s *Server) waitForPublicWSOpenAck(
 			return nil, http.StatusGatewayTimeout, "upstream timeout"
 		case <-stream.Done():
 			return nil, http.StatusBadGateway, "tunnel closed"
-		case msg := <-stream.Messages():
+		case msg, ok := <-stream.Messages():
+			if !ok {
+				return nil, http.StatusBadGateway, "tunnel closed"
+			}
 			stream.Release(msg)
 			if msg.Ack != nil {
 				return msg.Ack, 0, ""
@@ -37,7 +40,7 @@ func (s *Server) startPublicWSReadRelay(
 	streamID string,
 	sess *session,
 	publicConn *websocket.Conn,
-	readDone chan<- struct{},
+	readDone chan<- *tunnelproto.WSClose,
 ) {
 	publicConn.SetReadLimit(tunneltransport.SharedWSMessageLimit)
 	s.hub.wg.Go(func() {
@@ -45,10 +48,7 @@ func (s *Server) startPublicWSReadRelay(
 		for {
 			msgType, payload, err := publicConn.ReadMessage()
 			if err != nil {
-				_ = sess.writeJSON(tunnelproto.Message{
-					Kind:    tunnelproto.KindWSClose,
-					WSClose: tunneltransport.WSReadClose(streamID, err),
-				})
+				readDone <- tunneltransport.WSReadClose(streamID, err)
 				return
 			}
 			if err := sess.writeWSData(streamID, msgType, payload); err != nil {
@@ -75,8 +75,12 @@ func (s *Server) startPublicWSWriteRelay(
 				return
 			case <-stream.Done():
 				return
-			case msg := <-stream.Messages():
-				if err := stream.WriteSocket(publicConn, msg, wsWriteTimeout); err != nil || msg.Kind == tunnelproto.KindWSClose {
+			case msg, ok := <-stream.Messages():
+				if !ok {
+					stream.WriteOrderedClose(publicConn)
+					return
+				}
+				if err := stream.WriteSocket(publicConn, msg, wsWriteTimeout); err != nil {
 					return
 				}
 			}

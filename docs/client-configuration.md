@@ -13,6 +13,7 @@ Complete reference for all client flags, environment variables, and credential m
 | `expose soak --port 3000`           | Run many temporary clients against one local port |
 | `expose auth curl --url <url>`       | Authenticate curl against an access-form route    |
 | `expose login`                      | Save server URL and API key                       |
+| `expose profile list`               | List locally saved profiles and their server URLs |
 | `expose list`                       | List your tunnels and published sites            |
 | `expose server version`             | Print the running server's version                |
 | `expose version`                    | Print the local binary's version                  |
@@ -190,6 +191,8 @@ Credentials are stored in:
 File permissions are set to `0600` (owner-only read/write).
 
 ## Client profiles
+
+Run `expose profile list` to see the default login and named profiles saved on this machine. It works offline and omits API keys. Use `expose profile list --json` for an array of `profile` and `server` pairs, or `[]` if no logins are saved.
 
 Save a separate login for each server, then select the profile when running a client command:
 

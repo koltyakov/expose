@@ -36,6 +36,8 @@ func Run(args []string) int {
 		return runAuth(ctx, args[1:])
 	case "login":
 		return runClientLogin(ctx, args[1:])
+	case "profile":
+		return runProfile(args[1:])
 	case "list":
 		return runList(ctx, args[1:])
 	case "http":

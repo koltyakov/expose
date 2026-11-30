@@ -47,6 +47,33 @@ func ProfilePath(profile string) (string, error) {
 	return filepath.Join(filepath.Dir(Path()), "profiles", "profile-"+profile+".json"), nil
 }
 
+// ProfileNames lists saved logins, with the default first and named profiles
+// in the lexical order returned by os.ReadDir.
+func ProfileNames() ([]string, error) {
+	var names []string
+	if _, err := os.Stat(Path()); err == nil {
+		names = append(names, "default")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	dir := filepath.Join(filepath.Dir(Path()), "profiles")
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return names, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		name := strings.TrimSuffix(strings.TrimPrefix(entry.Name(), "profile-"), ".json")
+		path, err := ProfilePath(name)
+		if !entry.IsDir() && err == nil && path == filepath.Join(dir, entry.Name()) {
+			names = append(names, name)
+		}
+	}
+	return names, nil
+}
+
 // Load reads and validates the settings file. Returns an error if the file
 // is missing or contains empty credentials.
 func Load() (Credentials, error) {

@@ -95,25 +95,27 @@ func writeExposureList(out io.Writer, exposures []domain.Exposure, baseDomain st
 		widths[0] = min(widths[0], max(columns-metadataWidth-2, 1))
 	}
 	tableWidth := widths[0] + metadataWidth
-	writeRow := func(cells [5]string, codes [5]string) {
-		b.WriteString("  ")
-		for i := 0; i < visibleColumns; i++ {
-			cell := termui.TruncateRight(cells[i], widths[i])
-			b.WriteString(style.Style(codes[i], cell))
-			if i < visibleColumns-1 {
-				b.WriteString(strings.Repeat(" ", widths[i]-termui.VisibleRuneCount(cell)+2))
-			}
-		}
-		b.WriteByte('\n')
-	}
-	writeRow(headings, [5]string{termui.Dim, termui.Dim, termui.Dim, termui.Dim, termui.Dim})
+	visibleWidths := widths[:visibleColumns]
+	writeListRow(&b, style, visibleWidths, headings[:], []string{termui.Dim, termui.Dim, termui.Dim, termui.Dim, termui.Dim})
 	fmt.Fprintf(&b, "  %s\n", style.Style(termui.Dim, strings.Repeat("─", tableWidth)))
 	for _, r := range rows {
-		writeRow(r.cells, [5]string{termui.Cyan, termui.Dim, r.statusCode, termui.Dim, termui.Dim})
+		writeListRow(&b, style, visibleWidths, r.cells[:], []string{termui.Cyan, termui.Dim, r.statusCode, termui.Dim, termui.Dim})
 	}
 	b.WriteByte('\n')
 	_, err := io.WriteString(out, b.String())
 	return err
+}
+
+func writeListRow(b *strings.Builder, style termui.Styler, widths []int, cells, codes []string) {
+	b.WriteString("  ")
+	for i, width := range widths {
+		cell := termui.TruncateRight(cells[i], width)
+		b.WriteString(style.Style(codes[i], cell))
+		if i < len(widths)-1 {
+			b.WriteString(strings.Repeat(" ", width-termui.VisibleRuneCount(cell)+2))
+		}
+	}
+	b.WriteByte('\n')
 }
 
 func exposureExpires(at, now time.Time) string {

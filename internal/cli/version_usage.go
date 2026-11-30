@@ -33,6 +33,7 @@ Usage:
   expose auth curl --url URL            Login to a protected route and print curl-ready auth output
   expose login                          Save server URL and API key
   expose login --profile work            Save a separate server login
+  expose profile list                    List saved login profiles (--json for scripts)
   expose list                           List your tunnels and published sites (--json for scripts)
   expose up                             Start routes from ./expose.yml
   expose up -f expose.yml               Start routes from YAML config

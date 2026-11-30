@@ -97,10 +97,13 @@ func listCommand(ctx context.Context, args []string, out io.Writer) error {
 	if jsonOutput {
 		return json.NewEncoder(out).Encode(exposures)
 	}
-	color, columns := false, 0
-	if f, ok := out.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
-		color = os.Getenv("NO_COLOR") == ""
-		columns = termui.TerminalColumnsForWriter(out)
-	}
+	color, columns := listTerminalOptions(out)
 	return writeExposureList(out, exposures, req.URL.Hostname(), color, columns)
+}
+
+func listTerminalOptions(out io.Writer) (bool, int) {
+	if f, ok := out.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		return os.Getenv("NO_COLOR") == "", termui.TerminalColumnsForWriter(out)
+	}
+	return false, 0
 }

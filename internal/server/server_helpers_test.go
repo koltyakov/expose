@@ -413,7 +413,7 @@ func TestSessionWSPendingAbortOnlyClosesTarget(t *testing.T) {
 	second := newWSStream(1)
 	sess.wsPendingStore("first", first)
 	sess.wsPendingStore("second", second)
-	sess.wsPendingAbort("first")
+	sess.closePendingWS("first", nil)
 
 	select {
 	case <-first.Done():

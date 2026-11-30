@@ -24,7 +24,6 @@ const (
 	// Keep part of each hard aggregate limit available to lightly loaded
 	// sockets. A stalled socket cannot fill this headroom with small writes:
 	// eligibility depends on all its queued and in-flight bytes.
-	wsSmallBalance    = 4 << 10
 	wsTunnelHeadroom  = 64 << 10
 	wsProcessHeadroom = 512 << 10
 )
@@ -71,6 +70,7 @@ func WSReadClose(id string, err error) *tunnelproto.WSClose {
 type WSQueue struct {
 	messages        chan WSWrite
 	done            chan struct{}
+	closeFrame      []byte // immutable after done closes
 	once            sync.Once
 	senders         sync.RWMutex
 	held            bytebudget.Counter
@@ -133,7 +133,9 @@ func (q *WSQueue) reserve(n int64) WSQueueResult {
 		return WSStreamFull
 	}
 	tunnelLimit, processLimit := int64(wsTunnelBytes), int64(wsProcessBytes)
-	if q.held.Load() > wsSmallBalance {
+	// A queue can use the reserve while its entire balance fits in one
+	// tunnel's headroom. This also bounds its share of the process reserve.
+	if q.held.Load() > wsTunnelHeadroom {
 		tunnelLimit -= wsTunnelHeadroom
 		processLimit -= wsProcessHeadroom
 	}
@@ -200,7 +202,22 @@ func (q *WSQueue) Send(msg tunnelproto.Message, wait time.Duration) WSQueueResul
 // Close wakes waiting senders before taking the lock. Once all sends have
 // settled, no new write can race past the drain. In-flight writes stay charged.
 func (q *WSQueue) Close() {
+	q.CloseWithReason(nil)
+}
+
+// CloseWithReason saves at most one control frame for the socket owner. It
+// publishes the reason before waking the owner, even if the queue is full.
+func (q *WSQueue) CloseWithReason(reason *tunnelproto.WSClose) {
 	q.once.Do(func() {
+		if reason != nil {
+			// A control frame has at most 125 bytes, including the close code.
+			// Don't retain the peer's stream ID or an oversized reason string.
+			text := reason.Text
+			if len(text) > 123 {
+				text = ""
+			}
+			q.closeFrame = websocket.FormatCloseMessage(reason.Code, text)
+		}
 		close(q.done)
 		q.senders.Lock()
 		defer q.senders.Unlock()
@@ -213,6 +230,18 @@ func (q *WSQueue) Close() {
 			}
 		}
 	})
+}
+
+// WriteTerminalClose runs on socket teardown, outside the shared tunnel
+// reader. WriteControl can run alongside an in-flight socket write.
+func (q *WSQueue) WriteTerminalClose(conn *websocket.Conn) {
+	select {
+	case <-q.done:
+		if q.closeFrame != nil {
+			_ = conn.WriteControl(websocket.CloseMessage, q.closeFrame, time.Now().Add(time.Second))
+		}
+	default:
+	}
 }
 
 type wsSocketWriter interface {

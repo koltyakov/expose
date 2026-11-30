@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/koltyakov/expose/internal/config"
+	"github.com/koltyakov/expose/internal/domain"
 	"github.com/koltyakov/expose/internal/tunnelproto"
 	"github.com/koltyakov/expose/internal/tunneltransport"
 )
@@ -87,6 +90,64 @@ func TestPublicWSOpenFailure(t *testing.T) {
 	}
 	if status, _ := publicWSOpenFailure(&tunnelproto.WSOpenAck{Status: 999}); status != http.StatusBadGateway {
 		t.Fatalf("publicWSOpenFailure(invalid) status = %d, want %d", status, http.StatusBadGateway)
+	}
+}
+
+func TestPublicWSQueueRejectionClosesVisitorAndTunnelPeer(t *testing.T) {
+	control, peer := newServerWebSocketPair(t)
+	sess := &session{
+		transport: tunneltransport.NewWebSocketTransport(control),
+		writer:    tunneltransport.NewWebSocketWritePump(control, time.Second, 8, 8),
+		wsPending: make(map[string]*wsStream),
+	}
+	srv := New(config.ServerConfig{RequestTimeout: 3 * time.Second}, nil, slog.New(slog.DiscardHandler), "test")
+	done := make(chan struct{})
+	go func() { defer close(done); srv.readLoop(sess) }()
+	defer func() {
+		closeServerWebSocketPair(control, peer)
+		<-done
+		srv.hub.wg.Wait()
+	}()
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv.handlePublicWebSocket(w, r, domain.TunnelRoute{}, sess)
+	}))
+	defer front.Close()
+	type dialResult struct {
+		conn *websocket.Conn
+		err  error
+	}
+	visitorReady := make(chan dialResult, 1)
+	go func() {
+		dialer := websocket.Dialer{HandshakeTimeout: 3 * time.Second}
+		conn, _, err := dialer.Dial("ws"+strings.TrimPrefix(front.URL, "http"), nil)
+		visitorReady <- dialResult{conn, err}
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	_ = peer.SetReadDeadline(deadline)
+	var open tunnelproto.Message
+	if err := tunnelproto.ReadWSMessage(peer, &open); err != nil || open.WSOpen == nil {
+		t.Fatalf("open: %s, %v", open.Kind, err)
+	}
+	id := open.WSOpen.ID
+	if err := peer.WriteJSON(tunnelproto.Message{Kind: tunnelproto.KindWSOpenAck, WSOpenAck: &tunnelproto.WSOpenAck{ID: id, OK: true}}); err != nil {
+		t.Fatal(err)
+	}
+	visitor := <-visitorReady
+	if visitor.err != nil {
+		t.Fatal(visitor.err)
+	}
+	defer visitor.conn.Close()
+	_ = visitor.conn.SetReadDeadline(deadline)
+	sess.queuedWebSockets.Store(16 << 20) // other sockets hold the full tunnel budget
+	if err := peer.WriteJSON(tunnelproto.Message{Kind: tunnelproto.KindWSData, WSData: &tunnelproto.WSData{ID: id, MessageType: websocket.TextMessage, Data: []byte("rejected")}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := visitor.conn.ReadMessage(); !websocket.IsCloseError(err, websocket.CloseTryAgainLater) {
+		t.Fatalf("visitor expected close 1013, got %v", err)
+	}
+	var closeMsg tunnelproto.Message
+	if err := tunnelproto.ReadWSMessage(peer, &closeMsg); err != nil || closeMsg.WSClose == nil || closeMsg.WSClose.Code != websocket.CloseTryAgainLater || closeMsg.WSClose.ID != id {
+		t.Fatalf("tunnel peer close: %+v, error %v", closeMsg.WSClose, err)
 	}
 }
 

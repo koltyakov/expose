@@ -103,7 +103,11 @@ func newEndToEndProtectedTunnel(t testing.TB, transport string, upstreamHandler 
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	c := New(config.ClientConfig{ServerURL: serverURL, APIKey: "e2e-key", Name: "bench", LocalPort: port, Transport: transport, Timeout: 5 * time.Second, PingInterval: time.Second, ProtectMode: protectMode}, logger)
+	clientTransport := transport
+	if transport == tunnelCapabilityH3CompatV1 {
+		clientTransport = "quic"
+	}
+	c := New(config.ClientConfig{ServerURL: serverURL, APIKey: "e2e-key", Name: "bench", LocalPort: port, Transport: clientTransport, Timeout: 5 * time.Second, PingInterval: time.Second, ProtectMode: protectMode}, logger)
 	c.apiClient.Transport = publicTransport
 	c.h3TLSConfig = tlsConfig.Clone()
 	t.Cleanup(c.fwdClient.CloseIdleConnections)
@@ -128,9 +132,18 @@ func newEndToEndProtectedTunnel(t testing.TB, transport string, upstreamHandler 
 			t.Fatal(err)
 		}
 	} else {
+		if transport == tunnelCapabilityH3CompatV1 {
+			// Exercise production negotiation as with a compat-only server.
+			reg.Capabilities = slices.DeleteFunc(reg.Capabilities, isH3MultiStreamProtocol)
+		}
 		rt, err = newSessionRuntime(c, t.Context(), base.URL, reg)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if transport == tunnelCapabilityH3CompatV1 {
+			if _, shared := rt.(*clientSessionRuntime); !shared || rt.transportKind() != "quic" {
+				t.Fatalf("expected shared HTTP/3 tunnel, got %T (%s)", rt, rt.transportKind())
+			}
 		}
 	}
 	runtimeDone := make(chan struct{})
@@ -212,9 +225,16 @@ func (h *endToEndTunnel) get(ctx context.Context, path string) (*http.Response, 
 }
 
 func TestSharedWebSocketMessageLimitAtBothIngresses(t *testing.T) {
+	for _, transport := range []string{"ws", tunnelCapabilityH3CompatV1} {
+		t.Run(transport, func(t *testing.T) { testSharedWSMessageLimit(t, transport) })
+	}
+}
+
+func testSharedWSMessageLimit(t *testing.T, transport string) {
+	t.Helper()
 	upstream := make(chan *websocket.Conn, 1)
 	upgrader := websocket.Upgrader{}
-	h := newEndToEndTunnel(t, "ws", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := newEndToEndTunnel(t, transport, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if conn, err := upgrader.Upgrade(w, r, nil); err == nil {
 			upstream <- conn
 		}

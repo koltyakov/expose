@@ -86,7 +86,7 @@ Application WebSockets on shared tunnels accept text and binary messages up to *
 
 Queued and in-flight writes share limits of 8 MiB per socket, 16 MiB per tunnel, and 128 MiB across the server or across tunnel clients in one process. Each reservation includes retained capacity, retained strings and the 64-byte entry allowance. The count caps are 64 queued writes toward a visitor and 256 toward a local app.
 
-Within the aggregate limits, the last 64 KiB per tunnel and 512 KiB per process are available only to sockets whose total charge, including the new write, is at most 4 KiB. This lets small messages through when other sockets have filled the ordinary budget. If the applicable shared budget cannot admit a write, the relay aborts that stream and reports 1013 (try again later) to its tunnel peer. Only a per-socket queue overflow is reported as 1008 (slow consumer). HTTP budgets and dedicated HTTP/3 multistream WebSockets are unaffected.
+The last 64 KiB per tunnel and 512 KiB per process are reserved for sockets whose queued and in-flight writes, including the new write, fit within 64 KiB. A socket with an empty queue can still forward a 5 KiB message when other sockets hold the entire ordinary budget and enough reserve remains. If a write cannot fit its applicable shared budget, the relay sends close code 1013 (try again later) to the tunnel peer and attempts the same close on the local socket before disconnecting it. A per-socket queue overflow uses 1008 (slow consumer). HTTP budgets and dedicated HTTP/3 multistream WebSockets are unaffected.
 
 ## HTTP/3 Protocol Versions
 

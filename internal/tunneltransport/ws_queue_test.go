@@ -1,6 +1,7 @@
 package tunneltransport
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 	"time"
@@ -132,23 +133,57 @@ func TestWSQueueStalledSocketsLeaveRoomForHealthySocket(t *testing.T) {
 	}
 	healthy := NewWSQueue(1, &tunnel, &process)
 	defer healthy.Close()
+	payload := bytes.Repeat([]byte("h"), 5<<10)
 	for range 3 {
-		if got := healthy.Send(queueData([]byte("still flowing")), 0); got != WSEnqueued {
+		if got := healthy.Send(queueData(payload), 0); got != WSEnqueued {
 			t.Fatalf("healthy socket rejected: %v", got)
 		}
 		w := <-healthy.Messages()
-		if string(w.Data) != "still flowing" {
-			t.Fatalf("lost healthy socket data: %q", w.Data)
+		if !bytes.Equal(w.Data, payload) {
+			t.Fatalf("lost healthy socket data: %d bytes", len(w.Data))
 		}
 		healthy.Release(w)
 	}
 	// A larger write cannot use the reserve. Its rejection must describe
 	// tunnel pressure, even though the third socket's queue is empty.
-	if got := healthy.Send(queueData(make([]byte, wsSmallBalance)), 0); got != WSTunnelFull || got.CloseMessage("third").Code != websocket.CloseTryAgainLater {
+	if got := healthy.Send(queueData(make([]byte, wsTunnelHeadroom)), 0); got != WSTunnelFull || got.CloseMessage("third").Code != websocket.CloseTryAgainLater {
 		t.Fatalf("shared limit reported as %v", got)
 	}
 	if got := tunnel.Load(); got != wsTunnelBytes-wsTunnelHeadroom || process.Load() != got {
 		t.Fatalf("incorrect aggregate charge: tunnel %d, process %d", got, process.Load())
+	}
+}
+
+func TestWSQueueProcessReserveAcrossTunnels(t *testing.T) {
+	var process bytebudget.Counter
+	// Model bytes already retained by other tunnels. Each actual send below
+	// uses a distinct tunnel counter and shares this process counter.
+	process.Store(wsProcessBytes - wsProcessHeadroom)
+	var holders []*WSQueue
+	data := queueData(make([]byte, wsTunnelHeadroom-wsEntryBytes))
+	for range wsProcessHeadroom / wsTunnelHeadroom {
+		q := NewWSQueue(2, new(bytebudget.Counter), &process)
+		holders = append(holders, q)
+		if got := q.Send(queueData(make([]byte, wsTunnelHeadroom)), 0); got != WSProcessFull {
+			t.Fatalf("bulk write borrowed process headroom: %v", got)
+		}
+		if got := q.Send(data, 0); got != WSEnqueued {
+			t.Fatalf("fresh tunnel could not use process headroom: %v", got)
+		}
+		if got := q.Send(queueData([]byte("extra")), 0); got != WSProcessFull {
+			t.Fatalf("holder grew past its share of process headroom: %v", got)
+		}
+	}
+	other := NewWSQueue(1, new(bytebudget.Counter), &process)
+	defer other.Close()
+	if got := other.Send(queueData([]byte("x")), 0); got != WSProcessFull || process.Load() != wsProcessBytes || other.tunnel.Load() != 0 {
+		t.Fatalf("hard process limit: result %v, bytes %d", got, process.Load())
+	}
+	for _, q := range holders {
+		q.Close()
+	}
+	if process.Load() != wsProcessBytes-wsProcessHeadroom || other.Send(data, 0) != WSEnqueued {
+		t.Fatal("released process headroom could not be reused by another tunnel")
 	}
 }
 

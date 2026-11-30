@@ -41,7 +41,7 @@ func TestWSPendingSendDoesNotBlockOtherStreams(t *testing.T) {
 		healthy := newWSStream(1)
 		sess.wsPendingStore("healthy", healthy)
 		sess.wsPendingSend("healthy", tunnelproto.Message{Kind: tunnelproto.KindWSData}, 0)
-		sess.wsPendingDelete("healthy")
+		sess.closePendingWS("healthy", nil)
 	}()
 
 	select {

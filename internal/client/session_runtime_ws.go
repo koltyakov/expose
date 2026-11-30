@@ -54,6 +54,10 @@ func (rt *clientSessionRuntime) getWSConn(id string) (*localWebSocket, bool) {
 }
 
 func (rt *clientSessionRuntime) deleteWSConn(id string, conn *websocket.Conn) {
+	rt.closeLocalWS(id, conn, nil)
+}
+
+func (rt *clientSessionRuntime) closeLocalWS(id string, conn *websocket.Conn, reason *tunnelproto.WSClose) {
 	rt.wsMu.Lock()
 	stream := rt.wsConns[id]
 	if stream == nil || stream.conn != conn {
@@ -61,10 +65,21 @@ func (rt *clientSessionRuntime) deleteWSConn(id string, conn *websocket.Conn) {
 		return
 	}
 	delete(rt.wsConns, id)
+	if reason != nil {
+		// Transfer ownership before session shutdown can start waiting. No
+		// other path may close this socket ahead of the close control frame.
+		rt.requestWG.Go(func() {
+			<-stream.queue.Done()
+			stream.queue.WriteTerminalClose(conn)
+			_ = conn.Close()
+		})
+	}
 	rt.wsMu.Unlock()
 
-	stream.queue.Close()
-	_ = stream.conn.Close()
+	stream.queue.CloseWithReason(reason)
+	if reason == nil {
+		_ = conn.Close()
+	}
 	rt.client.trackWSClose(id)
 }
 
@@ -179,11 +194,12 @@ func (rt *clientSessionRuntime) handleWSData(data *tunnelproto.WSData) {
 		return
 	}
 	if result := stream.queue.Send(tunnelproto.Message{Kind: tunnelproto.KindWSData, WSData: data}, 0); result != tunneltransport.WSEnqueued {
-		rt.deleteWSConn(data.ID, stream.conn)
+		reason := result.CloseMessage(data.ID)
 		_ = rt.writeJSONAsync(tunnelproto.Message{
 			Kind:    tunnelproto.KindWSClose,
-			WSClose: result.CloseMessage(data.ID),
+			WSClose: reason,
 		})
+		rt.closeLocalWS(data.ID, stream.conn, reason)
 	}
 }
 
@@ -196,8 +212,6 @@ func (rt *clientSessionRuntime) handleWSClose(closeMsg *tunnelproto.WSClose) {
 		return
 	}
 	if stream.queue.Send(tunnelproto.Message{Kind: tunnelproto.KindWSClose, WSClose: closeMsg}, 0) != tunneltransport.WSEnqueued {
-		// The writer cannot accept this close. Tear down the local socket
-		// rather than writing an uncharged frame from the shared reader.
-		rt.deleteWSConn(closeMsg.ID, stream.conn)
+		rt.closeLocalWS(closeMsg.ID, stream.conn, closeMsg)
 	}
 }

@@ -498,7 +498,7 @@ func (s *Server) readLoop(sess *session) {
 			}
 			if result := sess.wsPendingSend(msg.WSClose.ID, msg, wsControlDispatchWait); result != tunneltransport.WSEnqueued {
 				s.log.Debug("could not queue websocket close", "reason", result.CloseMessage(msg.WSClose.ID).Text, "tunnel_id", sess.tunnelID, "stream_id", msg.WSClose.ID)
-				sess.wsPendingAbort(msg.WSClose.ID)
+				sess.closePendingWS(msg.WSClose.ID, msg.WSClose)
 			}
 		case tunnelproto.KindPing:
 			pong := tunnelproto.Message{Kind: tunnelproto.KindPong}
@@ -668,14 +668,14 @@ func (s *session) wsPendingSend(id string, msg tunnelproto.Message, wait time.Du
 
 func (s *Server) abortQueuedWebSocket(sess *session, reason *tunnelproto.WSClose) {
 	s.log.Warn("closing websocket", "reason", reason.Text, "tunnel_id", sess.tunnelID, "stream_id", reason.ID)
-	sess.wsPendingAbort(reason.ID)
 	_ = sess.writeJSONAsync(tunnelproto.Message{
 		Kind:    tunnelproto.KindWSClose,
 		WSClose: reason,
 	})
+	sess.closePendingWS(reason.ID, reason)
 }
 
-func (s *session) wsPendingAbort(id string) {
+func (s *session) closePendingWS(id string, reason *tunnelproto.WSClose) {
 	s.wsMu.Lock()
 	stream, ok := s.wsPending[id]
 	if ok {
@@ -683,19 +683,7 @@ func (s *session) wsPendingAbort(id string) {
 	}
 	s.wsMu.Unlock()
 	if ok {
-		stream.Close()
-	}
-}
-
-func (s *session) wsPendingDelete(id string) {
-	s.wsMu.Lock()
-	stream, ok := s.wsPending[id]
-	if ok {
-		delete(s.wsPending, id)
-	}
-	s.wsMu.Unlock()
-	if ok {
-		stream.Close()
+		stream.CloseWithReason(reason)
 	}
 }
 

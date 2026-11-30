@@ -191,6 +191,33 @@ func TestOverflowingLocalWebSocketIsClosedWithoutBlocking(t *testing.T) {
 	t.Run("retained bytes", func(t *testing.T) { testLocalWSOverflow(t, 256, make([]byte, 1, 4<<20), 2) })
 }
 
+func TestLocalWSQueueRejectionClosesAppAndTunnelPeer(t *testing.T) {
+	control, peer, closeTunnel := dialTestWebSocketPair(t)
+	defer closeTunnel()
+	conn, app, closeApp := dialTestWebSocketPair(t)
+	defer closeApp()
+	rt := &clientSessionRuntime{client: &Client{}, writer: tunneltransport.NewWebSocketWritePump(control, time.Second, 8, 8)}
+	defer rt.writer.Close()
+	const id = "ws_busy"
+	if !rt.setWSConn(id, conn) {
+		t.Fatal("failed to register local socket")
+	}
+	rt.startLocalWSReader(id, conn)
+	defer func() { rt.closeWSConns(); rt.requestWG.Wait() }()
+	rt.queuedWebSockets.Store(16 << 20)
+	rt.handleWSData(&tunnelproto.WSData{ID: id, MessageType: websocket.TextMessage, Data: []byte("rejected")})
+	deadline := time.Now().Add(3 * time.Second)
+	_ = app.SetReadDeadline(deadline)
+	if _, _, err := app.ReadMessage(); !websocket.IsCloseError(err, websocket.CloseTryAgainLater) {
+		t.Fatalf("local app expected close 1013, got %v", err)
+	}
+	_ = peer.SetReadDeadline(deadline)
+	var msg tunnelproto.Message
+	if err := tunnelproto.ReadWSMessage(peer, &msg); err != nil || msg.WSClose == nil || msg.WSClose.Code != websocket.CloseTryAgainLater || msg.WSClose.ID != id {
+		t.Fatalf("tunnel peer close: %+v, error %v", msg.WSClose, err)
+	}
+}
+
 func testLocalWSOverflow(t *testing.T, slots int, payload []byte, count int) {
 	t.Helper()
 	tunnelClientConn, tunnelServerConn, closeTunnel := dialTestWebSocketPair(t)

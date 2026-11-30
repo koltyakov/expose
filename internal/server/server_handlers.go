@@ -232,7 +232,7 @@ func (s *Server) handlePublicWebSocket(w http.ResponseWriter, r *http.Request, r
 	streamID := s.nextWSStreamID()
 	stream := tunneltransport.NewWSQueue(64, &sess.queuedWebSockets, &s.queuedWebSockets)
 	sess.wsPendingStore(streamID, stream)
-	defer sess.wsPendingDelete(streamID)
+	defer sess.closePendingWS(streamID, nil)
 
 	headers := tunnelproto.ShallowCloneHeaders(r.Header)
 	netutil.RemoveHopByHopHeadersPreserveUpgrade(headers)
@@ -316,5 +316,7 @@ func (s *Server) handlePublicWebSocket(w http.ResponseWriter, r *http.Request, r
 	case <-r.Context().Done():
 	case <-readDone:
 	case <-writeDone:
+	case <-stream.Done():
 	}
+	stream.WriteTerminalClose(publicConn)
 }

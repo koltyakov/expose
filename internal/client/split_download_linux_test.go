@@ -53,7 +53,7 @@ func TestSplitDownloadEndpoint(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 		if _, err := db.CreateAPIKeyWithLimit(t.Context(), "bench", auth.HashAPIKey(key, ""), 1); err != nil {
 			t.Fatal(err)
 		}
@@ -214,7 +214,7 @@ func startSplitDownload(t *testing.T, dir, transport string, payload []byte) (*e
 			}
 			if err == nil {
 				body, err := io.ReadAll(resp.Body)
-				resp.Body.Close()
+				_ = resp.Body.Close()
 				if err == nil && resp.StatusCode == 200 && (expected == nil || bytes.Equal(expected, body)) {
 					return
 				}
@@ -244,7 +244,7 @@ func runSplitDownload(t *testing.T, round, size, workers int, transport string, 
 		if err != nil {
 			return err
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		n, err := io.ReadFull(resp.Body, buf)
 		if err != nil {
 			return err

@@ -18,7 +18,30 @@ func (s *Server) sendRequestBodyWith(reqID string, r *http.Request, headers map[
 	if err != nil || !streamed {
 		return streamed, err
 	}
-	return true, streamRequestBody(reqID, r, writeMsg, writeChunk, func() bool { return false })
+	u := &requestUpload{r: r}
+	return true, u.streamRequestBody(reqID, writeMsg, writeChunk)
+}
+
+func TestUploadFinishDoesNotInterruptVisitorAfterEOF(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/upload", bytes.NewBufferString("body"))
+	w := &siteDeadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+	sendingEnd := make(chan struct{})
+	release := make(chan struct{})
+	// The peer can answer before the tunnel writer returns from sending the
+	// end frame. At that point only the tunnel write needs interrupting.
+	u := (&Server{}).startRequestUpload(w, r, "upload", func(msg tunnelproto.Message) error {
+		if msg.Kind != tunnelproto.KindReqBodyEnd {
+			t.Errorf("unexpected upload message: %s", msg.Kind)
+		}
+		close(sendingEnd)
+		<-release
+		return nil
+	}, func([]byte) error { return nil }, func() { close(release) }, nil)
+	<-sendingEnd
+	u.finish(false)
+	if len(w.readDeadlines) != 0 {
+		t.Fatalf("finish set a visitor read deadline after EOF: %v", w.readDeadlines)
+	}
 }
 
 func (s *Server) sendRequestBody(sess *session, reqID string, r *http.Request, headers map[string][]string) (bool, error) {

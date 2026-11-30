@@ -80,6 +80,7 @@ func (s *Server) proxyPublicHTTPH3MultiStream(w http.ResponseWriter, r *http.Req
 		}, func() {
 			// Abandon a blocked write. The worker is not reused after an
 			// interrupted upload.
+			requeue = false
 			stream.CancelWrite(0)
 		}, func(err error) {
 			switch {

@@ -38,10 +38,10 @@ func (h *endToEndTunnel) assertHealthy(t *testing.T, client *http.Client) {
 		if err != nil {
 			t.Fatalf("follow-up request %d: %v", i, err)
 		}
-		body, _ := io.ReadAll(resp.Body)
+		body, err := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK || string(body) != "ready" {
-			t.Fatalf("follow-up request %d: status=%d body=%q", i, resp.StatusCode, body)
+		if err != nil || resp.StatusCode != http.StatusOK || string(body) != "ready" {
+			t.Fatalf("follow-up request %d: status=%d body=%q err=%v", i, resp.StatusCode, body, err)
 		}
 	}
 }

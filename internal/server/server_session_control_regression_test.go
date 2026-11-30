@@ -115,8 +115,10 @@ func TestRejectedWSOpenAckClosesPeerWithFullControlQueue(t *testing.T) {
 		t.Fatal("rejected open ack stalled unrelated response")
 	}
 	r := io.MultiReader(bytes.NewReader(first[:]), peer)
-	if read(r).Kind != tunnelproto.KindPing || read(r).Kind != tunnelproto.KindPing {
-		t.Fatal("lost queued controls")
+	for i := range 2 {
+		if kind := read(r).Kind; kind != tunnelproto.KindPing {
+			t.Fatalf("queued control %d: got %s, want ping", i+1, kind)
+		}
 	}
 	if closeMsg := read(r).WSClose; closeMsg == nil || closeMsg.ID != open.ID || closeMsg.Code != websocket.CloseTryAgainLater {
 		t.Fatalf("upstream socket did not receive its rejection: %+v", closeMsg)

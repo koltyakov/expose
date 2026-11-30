@@ -50,6 +50,7 @@ type requestUpload struct {
 	r       *http.Request
 	rc      *http.ResponseController
 	stopped atomic.Bool
+	bodyEOF atomic.Bool
 	done    chan struct{}
 
 	// interruptTunnel, when set, unblocks a pending tunnel write. It must be
@@ -80,7 +81,7 @@ func (s *Server) startRequestUpload(
 	u := &requestUpload{r: r, rc: rc, done: make(chan struct{}), interruptTunnel: interruptTunnel}
 	go func() {
 		defer close(u.done)
-		err := streamRequestBody(reqID, r, writeMsg, writeChunk, u.stopped.Load)
+		err := u.streamRequestBody(reqID, writeMsg, writeChunk)
 		u.mu.Lock()
 		u.err = err
 		u.mu.Unlock()
@@ -155,6 +156,12 @@ func (u *requestUpload) finish(drain bool) {
 	ticker := time.NewTicker(uploadInterruptRetry)
 	defer ticker.Stop()
 	for {
+		if u.bodyEOF.Load() {
+			// net/http may already be reading the next HTTP/1 request. Only
+			// the tunnel write or upload cleanup is still in progress.
+			<-u.done
+			return
+		}
 		if err := u.rc.SetReadDeadline(time.Now()); err != nil {
 			// Writers without deadline support (tests, wrappers) fall back to
 			// closing the body, which unblocks HTTP/2, HTTP/3 and pipe readers.

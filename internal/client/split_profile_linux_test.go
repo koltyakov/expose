@@ -95,7 +95,7 @@ func (p *splitProfiler) command(t *testing.T, op string) {
 
 func serveSplitProfile(mode, role string) {
 	control := os.NewFile(3, "profile-control")
-	defer control.Close()
+	defer func() { _ = control.Close() }()
 	dir := os.Getenv("EXPOSE_BENCH_PROFILE_DIR")
 	var first, last runtime.MemStats
 	var cpu *os.File

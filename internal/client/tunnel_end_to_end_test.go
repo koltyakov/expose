@@ -247,9 +247,9 @@ func testSharedWSMessageLimit(t *testing.T, transport string) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer visitor.Close()
+			defer func() { _ = visitor.Close() }()
 			app := <-upstream
-			defer app.Close()
+			defer func() { _ = app.Close() }()
 			sender, receiver := visitor, app
 			if source == "upstream" {
 				sender, receiver = app, visitor

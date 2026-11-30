@@ -23,7 +23,9 @@ func TestRunUpOnlyHostRegistersOneRouterWithAllRoutes(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	origin := func(name string) int {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			fmt.Fprint(w, name+r.URL.Path)
+			if _, err := fmt.Fprint(w, name+r.URL.Path); err != nil {
+				t.Error(err)
+			}
 		}))
 		t.Cleanup(srv.Close)
 		return srv.Listener.Addr().(*net.TCPAddr).Port
@@ -53,7 +55,7 @@ func TestRunUpOnlyHostRegistersOneRouterWithAllRoutes(t *testing.T) {
 				return
 			}
 			body, err := io.ReadAll(resp.Body)
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			if err != nil || string(body) != want {
 				t.Errorf("route %s: %q, %v", path, body, err)
 			}

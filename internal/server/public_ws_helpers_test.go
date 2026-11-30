@@ -136,7 +136,7 @@ func TestPublicWSQueueRejectionClosesVisitorAndTunnelPeer(t *testing.T) {
 	if visitor.err != nil {
 		t.Fatal(visitor.err)
 	}
-	defer visitor.conn.Close()
+	defer func() { _ = visitor.conn.Close() }()
 	_ = visitor.conn.SetReadDeadline(deadline)
 	sess.queuedWebSockets.Store(16 << 20) // other sockets hold the full tunnel budget
 	if err := peer.WriteJSON(tunnelproto.Message{Kind: tunnelproto.KindWSData, WSData: &tunnelproto.WSData{ID: id, MessageType: websocket.TextMessage, Data: []byte("rejected")}}); err != nil {

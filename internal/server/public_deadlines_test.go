@@ -11,8 +11,53 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/koltyakov/expose/internal/tunnelproto"
 )
+
+type duplexDeadlineWriter struct{ deadlineConnectionWriter }
+
+func (*duplexDeadlineWriter) EnableFullDuplex() error { return nil }
+func (*duplexDeadlineWriter) Flush()                  {}
+
+func TestPublicDeadlinesFullDuplexWritesDoNotExtendUpload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, peer := net.Pipe()
+		defer func() { _ = conn.Close(); _ = peer.Close() }()
+		// The visitor reads the response but sends no more request bytes.
+		go func() { _, _ = io.Copy(io.Discard, peer) }()
+		w := &duplexDeadlineWriter{deadlineConnectionWriter{conn, make(http.Header)}}
+		r := httptest.NewRequest(http.MethodPost, "/upload", conn)
+		const timeout = time.Second
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upload := (&Server{}).startRequestUpload(w, r, "upload",
+				func(tunnelproto.Message) error { return nil }, func([]byte) error { return nil }, nil, nil)
+			defer upload.finish(false)
+			synctest.Wait() // the upload is blocked in Read with its deadline armed
+			w.WriteHeader(http.StatusOK)
+			for range 3 {
+				time.Sleep(timeout / 4)
+				if _, err := w.Write([]byte("progress")); err != nil {
+					t.Fatal(err)
+				}
+				w.(http.Flusher).Flush()
+			}
+			time.Sleep(timeout / 4)
+			synctest.Wait()
+			select {
+			case <-upload.doneCh():
+				if err, ok := upload.failure().(net.Error); !ok || !err.Timeout() {
+					t.Fatalf("expected an upload timeout, got %v", upload.failure())
+				}
+			default:
+				t.Fatal("response writes kept the upload blocked past its read deadline")
+			}
+		})
+		publicDeadlineMiddleware(handler, timeout, timeout).ServeHTTP(w, r)
+	})
+}
 
 func TestPublicDeadlinesBoundImplicitBodyDrains(t *testing.T) {
 	for _, operation := range []string{"write", "flush", "close", "buffered"} {

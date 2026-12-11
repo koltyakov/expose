@@ -50,15 +50,8 @@ var (
 
 func joinForwardTarget(base *url.URL, path, rawPath, rawQuery string) url.URL {
 	target := *base
-	basePath := strings.TrimSuffix(base.Path, "/")
-	target.Path = basePath + path
+	target.Path, target.RawPath = netutil.ForwardPath(base, &url.URL{Path: path, RawPath: rawPath}, "")
 	target.RawQuery = rawQuery
-
-	baseRawPath := strings.TrimSuffix(base.EscapedPath(), "/")
-	if rawPath == "" {
-		rawPath = escapePathPreservingSlashes(path)
-	}
-	target.RawPath = baseRawPath + rawPath
 	return target
 }
 
@@ -73,17 +66,6 @@ func newForwardRequest(ctx context.Context, method string, target url.URL, body 
 	req.URL = &target
 	req.Host = target.Host
 	return req, nil
-}
-
-func escapePathPreservingSlashes(path string) string {
-	if path == "" {
-		return ""
-	}
-	segments := strings.Split(path, "/")
-	for i := range segments {
-		segments[i] = url.PathEscape(segments[i])
-	}
-	return strings.Join(segments, "/")
 }
 
 func (c *Client) forwardLocal(ctx context.Context, base *url.URL, req *tunnelproto.HTTPRequest) *tunnelproto.HTTPResponse {

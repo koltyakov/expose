@@ -36,6 +36,18 @@ func runAPIKeyAdmin(ctx context.Context, args []string) int {
 	}
 }
 
+func parseAPIKeyFlags(fs *flag.FlagSet, args []string) error {
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		err := fmt.Errorf("%s: unexpected argument %q", fs.Name(), fs.Arg(0))
+		_, _ = fmt.Fprintln(fs.Output(), err)
+		return err
+	}
+	return nil
+}
+
 func runAPIKeyCreate(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("apikey-create", flag.ContinueOnError)
 	var dbPath, name, pepper string
@@ -44,8 +56,12 @@ func runAPIKeyCreate(ctx context.Context, args []string) int {
 	fs.StringVar(&name, "name", "default", "key label")
 	fs.StringVar(&pepper, "api-key-pepper", envOr("EXPOSE_API_KEY_PEPPER", ""), "hash pepper override")
 	fs.IntVar(&tunnelLimit, "tunnel-limit", defaultTunnelLimit, "max active tunnels for this key (-1 = unlimited)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseAPIKeyFlags(fs, args); err != nil {
 		return flagParseExitCode(err, "")
+	}
+	if tunnelLimit < -1 {
+		fmt.Fprintln(os.Stderr, "--tunnel-limit must be -1 or greater")
+		return 2
 	}
 
 	store, code := openSQLiteStoreOrExit(dbPath)
@@ -82,7 +98,7 @@ func runAPIKeyList(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("apikey-list", flag.ContinueOnError)
 	var dbPath string
 	fs.StringVar(&dbPath, "db", defaultDBPath(), "sqlite db path")
-	if err := fs.Parse(args); err != nil {
+	if err := parseAPIKeyFlags(fs, args); err != nil {
 		return flagParseExitCode(err, "")
 	}
 
@@ -112,7 +128,7 @@ func runAPIKeyRevoke(ctx context.Context, args []string) int {
 	var dbPath, id string
 	fs.StringVar(&dbPath, "db", defaultDBPath(), "sqlite db path")
 	fs.StringVar(&id, "id", "", "key id")
-	if err := fs.Parse(args); err != nil {
+	if err := parseAPIKeyFlags(fs, args); err != nil {
 		return flagParseExitCode(err, "")
 	}
 	if id == "" {
@@ -156,12 +172,26 @@ func runAPIKeySetLimit(ctx context.Context, args []string) int {
 	var tunnelLimit int
 	fs.StringVar(&dbPath, "db", defaultDBPath(), "sqlite db path")
 	fs.StringVar(&id, "id", "", "key id")
-	fs.IntVar(&tunnelLimit, "tunnel-limit", -1, "max active tunnels for this key (-1 = unlimited)")
-	if err := fs.Parse(args); err != nil {
+	fs.IntVar(&tunnelLimit, "tunnel-limit", 0, "required max active tunnels for this key (-1 = unlimited)")
+	if err := parseAPIKeyFlags(fs, args); err != nil {
 		return flagParseExitCode(err, "")
 	}
 	if id == "" {
 		fmt.Fprintln(os.Stderr, "missing --id")
+		return 2
+	}
+	var limitSet bool
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "tunnel-limit" {
+			limitSet = true
+		}
+	})
+	if !limitSet {
+		fmt.Fprintln(os.Stderr, "missing --tunnel-limit")
+		return 2
+	}
+	if tunnelLimit < -1 {
+		fmt.Fprintln(os.Stderr, "--tunnel-limit must be -1 or greater")
 		return 2
 	}
 

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/koltyakov/expose/internal/netutil"
 )
 
 const (
@@ -55,6 +57,10 @@ func startUpLocalRouter(ctx context.Context, routes []upLocalRoute, log *slog.Lo
 			return nil, 0, fmt.Errorf("build target for %s: %w", r.Name, err)
 		}
 		routeCopy := r
+		stripPrefix := ""
+		if r.StripPrefix && r.PathPrefix != "/" {
+			stripPrefix = r.PathPrefix
+		}
 		proxy := &httputil.ReverseProxy{
 			Rewrite: func(preq *httputil.ProxyRequest) {
 				preq.SetURL(target)
@@ -69,13 +75,12 @@ func startUpLocalRouter(ctx context.Context, routes []upLocalRoute, log *slog.Lo
 					}
 				}
 				preq.Out.Header.Set(upRoutePublicPathHeader, preq.In.URL.Path)
-				if routeCopy.StripPrefix && routeCopy.PathPrefix != "" && routeCopy.PathPrefix != "/" {
-					preq.Out.Header.Set(upRouteMountPrefixHeader, routeCopy.PathPrefix)
+				if stripPrefix != "" {
+					preq.Out.Header.Set(upRouteMountPrefixHeader, stripPrefix)
 				} else {
 					preq.Out.Header.Del(upRouteMountPrefixHeader)
 				}
-				preq.Out.URL.Path = rewriteUpstreamPath(preq.In.URL.Path, routeCopy.PathPrefix, routeCopy.StripPrefix)
-				preq.Out.URL.RawPath = rewriteUpstreamRawPath(preq.In.URL.RawPath, routeCopy.PathPrefix, routeCopy.StripPrefix)
+				preq.Out.URL.Path, preq.Out.URL.RawPath = netutil.ForwardPath(target, preq.In.URL, stripPrefix)
 			},
 			Transport:  transport,
 			BufferPool: upRouterProxyBufferPool,
@@ -156,64 +161,6 @@ func upPathPrefixMatches(prefix, path string) bool {
 		return true
 	}
 	return strings.HasPrefix(path, prefix+"/")
-}
-
-func rewriteUpstreamPath(path, prefix string, strip bool) string {
-	if path == "" {
-		path = "/"
-	}
-	if !strip || prefix == "" || prefix == "/" {
-		return path
-	}
-	if path == prefix {
-		return "/"
-	}
-	if strings.HasPrefix(path, prefix+"/") {
-		out := strings.TrimPrefix(path, prefix)
-		if out == "" {
-			return "/"
-		}
-		if !strings.HasPrefix(out, "/") {
-			out = "/" + out
-		}
-		return out
-	}
-	return path
-}
-
-func rewriteUpstreamRawPath(rawPath, prefix string, strip bool) string {
-	if rawPath == "" {
-		return ""
-	}
-	if !strip || prefix == "" || prefix == "/" {
-		return rawPath
-	}
-	escapedPrefix := escapePathPreservingSlashes(prefix)
-	if rawPath == escapedPrefix {
-		return "/"
-	}
-	if strings.HasPrefix(rawPath, escapedPrefix+"/") {
-		out := strings.TrimPrefix(rawPath, escapedPrefix)
-		if out == "" {
-			return "/"
-		}
-		if !strings.HasPrefix(out, "/") {
-			out = "/" + out
-		}
-		return out
-	}
-	return rawPath
-}
-
-func escapePathPreservingSlashes(path string) string {
-	if path == "" {
-		return ""
-	}
-	segments := strings.Split(path, "/")
-	for i := range segments {
-		segments[i] = url.PathEscape(segments[i])
-	}
-	return strings.Join(segments, "/")
 }
 
 func newUpRouterTransport(routeCount int) *http.Transport {

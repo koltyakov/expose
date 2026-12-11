@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/gorilla/websocket"
 )
 
 func TestStartUpLocalRouterConfiguresDedicatedProxyResources(t *testing.T) {
@@ -54,36 +56,6 @@ func TestUpPathPrefixMatchesSegmentAware(t *testing.T) {
 	}
 	if !upPathPrefixMatches("/", "/anything") {
 		t.Fatal("expected root route to match all paths")
-	}
-}
-
-func TestRewriteUpstreamPath(t *testing.T) {
-	if got := rewriteUpstreamPath("/api", "/api", true); got != "/" {
-		t.Fatalf("rewrite exact: got %q", got)
-	}
-	if got := rewriteUpstreamPath("/api/users", "/api", true); got != "/users" {
-		t.Fatalf("rewrite child: got %q", got)
-	}
-	if got := rewriteUpstreamPath("/apiv2/users", "/api", true); got != "/apiv2/users" {
-		t.Fatalf("rewrite non-match should be unchanged, got %q", got)
-	}
-	if got := rewriteUpstreamPath("/api/users", "/api", false); got != "/api/users" {
-		t.Fatalf("rewrite disabled: got %q", got)
-	}
-}
-
-func TestRewriteUpstreamRawPath(t *testing.T) {
-	if got := rewriteUpstreamRawPath("/api/files/a%2Fb", "/api", true); got != "/files/a%2Fb" {
-		t.Fatalf("rewrite escaped child: got %q", got)
-	}
-	if got := rewriteUpstreamRawPath("/api", "/api", true); got != "/" {
-		t.Fatalf("rewrite exact escaped path: got %q", got)
-	}
-	if got := rewriteUpstreamRawPath("/api%20space/users", "/api space", true); got != "/users" {
-		t.Fatalf("rewrite escaped prefix: got %q", got)
-	}
-	if got := rewriteUpstreamRawPath("/apiv2/files/a%2Fb", "/api", true); got != "/apiv2/files/a%2Fb" {
-		t.Fatalf("rewrite non-match should be unchanged, got %q", got)
 	}
 }
 
@@ -329,6 +301,60 @@ func TestStartUpLocalRouterPreservesEscapedPath(t *testing.T) {
 	}
 	if got.requestURI != "/files/a%2Fb" {
 		t.Fatalf("expected upstream request URI to preserve escapes, got %q", got.requestURI)
+	}
+}
+
+func TestUpRouterPreservesRequestURIWhenStrippingPrefix(t *testing.T) {
+	t.Parallel()
+	upgrader := websocket.Upgrader{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		header := http.Header{"X-Received-Uri": {r.RequestURI}}
+		if websocket.IsWebSocketUpgrade(r) {
+			conn, err := upgrader.Upgrade(w, r, header)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_ = conn.Close()
+			return
+		}
+		w.Header().Set("X-Received-Uri", r.RequestURI)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+	upstreamPort := upstream.Listener.Addr().(*net.TCPAddr).Port
+	router, port, err := startUpLocalRouter(t.Context(), []upLocalRoute{
+		{Name: "root", PathPrefix: "/", LocalPort: upstreamPort},
+		{Name: "api", PathPrefix: "/api", StripPrefix: true, LocalPort: upstreamPort},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = router.server.Close() }()
+
+	for _, tc := range []struct{ uri, want string }{
+		{"/%61pi/files/a%2Fb", "/files/a%2Fb"},
+		{"/api/catalog/a,b;v=1", "/catalog/a,b;v=1"},
+		{"/a%70i/files/a%2fb,c;v=1?x=%2F", "/files/a%2fb,c;v=1?x=%2F"},
+		{"/catalog/a,b;v=1", "/catalog/a,b;v=1"},
+	} {
+		addr := fmt.Sprintf("127.0.0.1:%d%s", port, tc.uri)
+		resp, err := http.Get("http://" + addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if got := resp.Header.Get("X-Received-Uri"); got != tc.want {
+			t.Errorf("HTTP %s: upstream URI=%q, want %q", tc.uri, got, tc.want)
+		}
+		conn, resp, err := websocket.DefaultDialer.DialContext(t.Context(), "ws://"+addr, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.Close()
+		if got := resp.Header.Get("X-Received-Uri"); got != tc.want {
+			t.Errorf("WebSocket %s: upstream URI=%q, want %q", tc.uri, got, tc.want)
+		}
 	}
 }
 

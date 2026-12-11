@@ -163,6 +163,16 @@ type publicDeadlineWriter struct {
 
 func (w *publicDeadlineWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+func (w *publicDeadlineWriter) EnableFullDuplex() error {
+	if err := w.controller.EnableFullDuplex(); err != nil {
+		return err
+	}
+	// net/http no longer drains the HTTP/1 body on response writes.
+	// Only the upload should set or clear the visitor's read deadline.
+	w.drainTimeout = 0
+	return nil
+}
+
 func (w *publicDeadlineWriter) beginWrite() {
 	if w.multiplexed && w.timeout > 0 {
 		// HTTP/2 deadline updates synchronously cross into its connection loop.

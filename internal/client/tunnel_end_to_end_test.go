@@ -224,6 +224,51 @@ func (h *endToEndTunnel) get(ctx context.Context, path string) (*http.Response, 
 	return h.client.Do(req)
 }
 
+func TestTunnelEndToEndPreservesRequestURI(t *testing.T) {
+	for _, transport := range []string{"ws", "quic"} {
+		t.Run(transport, func(t *testing.T) {
+			upgrader := websocket.Upgrader{}
+			h := newEndToEndTunnel(t, transport, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if websocket.IsWebSocketUpgrade(r) {
+					conn, err := upgrader.Upgrade(w, r, nil)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					defer func() { _ = conn.Close() }()
+					_ = conn.WriteMessage(websocket.TextMessage, []byte(r.RequestURI))
+					_, _, _ = conn.ReadMessage() // keep the socket open until the visitor closes it
+					return
+				}
+				_, _ = io.WriteString(w, r.RequestURI)
+			}), 5*time.Second)
+			dialer := websocket.Dialer{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, HandshakeTimeout: 5 * time.Second}
+			for _, uri := range []string{"/catalog/a,b;v=1", "/%61pi/files/a%2Fb?x=%2F"} {
+				resp, err := h.get(t.Context(), uri)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, err := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if err != nil || resp.StatusCode != http.StatusOK || string(body) != uri {
+					t.Errorf("HTTP %s: status=%d upstream URI=%q err=%v", uri, resp.StatusCode, body, err)
+				}
+
+				conn, _, err := dialer.DialContext(t.Context(), "wss"+strings.TrimPrefix(h.url, "https")+uri, http.Header{"Host": {"bench.example.com"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				_, body, err = conn.ReadMessage()
+				_ = conn.Close()
+				if err != nil || string(body) != uri {
+					t.Errorf("WebSocket %s: upstream URI=%q err=%v", uri, body, err)
+				}
+			}
+		})
+	}
+}
+
 func TestSharedWebSocketMessageLimitAtBothIngresses(t *testing.T) {
 	for _, transport := range []string{"ws", tunnelCapabilityH3CompatV1} {
 		t.Run(transport, func(t *testing.T) { testSharedWSMessageLimit(t, transport) })

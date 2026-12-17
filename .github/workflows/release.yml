@@ -4,12 +4,13 @@ on:
   push:
     tags:
       - "v*.*.*"
+      - "!v*-rehearsal"
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Tag to release"
-        required: true
-        type: string
+      notarize:
+        description: Rehearsal only. Submit to Apple instead of just signing and authenticating
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,18 +21,16 @@ concurrency:
 
 env:
   GORELEASER_VERSION: "v2.16.0"
+  GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
 
 jobs:
   verify:
     runs-on: ubuntu-24.04
     steps:
       - name: Validate release ref
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          if [ "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]; then
-            echo "workflow_dispatch must be run from tag $RELEASE_TAG (current ref: $GITHUB_REF)" >&2
+          if [[ ! "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Run Release from a version tag" >&2
             exit 1
           fi
 
@@ -39,7 +38,7 @@ jobs:
         uses: actions/checkout@v7 # v7
         with:
           fetch-depth: 0
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: ${{ github.sha }}
 
       - name: Set up Go
         uses: actions/setup-go@v7 # v7
@@ -68,6 +67,7 @@ jobs:
           args: check
 
   installers:
+    if: github.event_name == 'push'
     strategy:
       matrix:
         os: [ubuntu-24.04, windows-2025]
@@ -75,7 +75,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: ${{ github.sha }}
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -85,8 +85,111 @@ jobs:
         env:
           EXPOSE_TEST_REQUIRE_INSTALLERS: "1"
 
+  macos:
+    needs: verify
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: macos-15
+    timeout-minutes: 20
+    environment:
+      name: macos-signing
+      deployment: false
+    outputs:
+      submission_id: ${{ steps.sign.outputs.submission_id }}
+      archive_sha256: ${{ steps.sign.outputs.archive_sha256 }}
+      code_hashes: ${{ steps.sign.outputs.code_hashes }}
+      arm64: ${{ steps.sign.outputs.arm64 }}
+      amd64: ${{ steps.sign.outputs.amd64 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: goreleaser/goreleaser-action@v7
+        with:
+          version: ${{ env.GORELEASER_VERSION }}
+          install-only: true
+      - name: Build Darwin executables with public updater pins
+        env:
+          RELEASE_SIGNING_PUBLIC_KEYS: ${{ vars.RELEASE_SIGNING_PUBLIC_KEYS }}
+        run: |
+          go run ./cmd/release-sign -mode prepare
+          mkdir "$RUNNER_TEMP/darwin"
+          for arch in arm64 amd64; do
+            GOOS=darwin GOARCH="$arch" goreleaser build --single-target --clean \
+              --skip=before,post-hooks --output "$RUNNER_TEMP/darwin/expose_darwin_$arch"
+          done
+      - name: Verify Developer ID signatures and Apple credentials
+        id: sign
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ vars.APPLE_API_ISSUER_ID }}
+          MODE: ${{ (github.event_name == 'push' || inputs.notarize) && 'submit' || 'check' }}
+        run: bash scripts/sign-macos.sh "$MODE" expose "$RUNNER_TEMP/darwin"
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push'
+        with:
+          name: signed-darwin
+          path: ${{ runner.temp }}/darwin/expose_darwin_*
+          if-no-files-found: error
+          retention-days: 1
+
+  notary:
+    needs: macos
+    if: github.event_name == 'push' || inputs.notarize
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    environment:
+      name: macos-signing
+      deployment: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Wait for acceptance and verify both tickets
+        env:
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ vars.APPLE_API_ISSUER_ID }}
+          SUBMISSION_ID: ${{ needs.macos.outputs.submission_id }}
+          SUBMISSION_SHA256: ${{ needs.macos.outputs.archive_sha256 }}
+          CODE_HASHES: ${{ needs.macos.outputs.code_hashes }}
+        run: node scripts/wait-notary.mjs
+
+  tickets:
+    needs: [macos, notary]
+    if: github.event_name == 'push'
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: signed-darwin
+      - name: Check the submitted executables online
+        env:
+          ARM64: ${{ needs.macos.outputs.arm64 }}
+          AMD64: ${{ needs.macos.outputs.amd64 }}
+        run: |
+          [[ $ARM64 =~ ^[a-f0-9]{64}$ && $AMD64 =~ ^[a-f0-9]{64}$ ]]
+          printf '%s  expose_darwin_arm64\n%s  expose_darwin_amd64\n' "$ARM64" "$AMD64" | shasum -a 256 -c -
+          for file in expose_darwin_arm64 expose_darwin_amd64; do
+            chmod +x "$file"
+            codesign --verify --strict --check-notarization "$file"
+          done
+
   goreleaser:
-    needs: [verify, installers]
+    needs: [macos, tickets, installers]
+    if: github.event_name == 'push' && !endsWith(github.ref_name, '-rehearsal')
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -99,7 +202,7 @@ jobs:
         uses: actions/checkout@v7 # v7
         with:
           fetch-depth: 0
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: ${{ github.sha }}
 
       - name: Set up Go
         uses: actions/setup-go@v7 # v7
@@ -113,6 +216,10 @@ jobs:
         env:
           RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: signed-darwin
+          path: ${{ runner.temp }}/darwin
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v7 # v7
         with:
@@ -121,4 +228,6 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SIGNED_ARM64_SHA256: ${{ needs.macos.outputs.arm64 }}
+          SIGNED_AMD64_SHA256: ${{ needs.macos.outputs.amd64 }}
           RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}

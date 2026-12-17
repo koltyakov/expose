@@ -23,6 +23,9 @@ builds:
       - arm64
     ldflags:
       - -s -w -X github.com/koltyakov/expose/internal/cli.Version={{.Version}} -X 'github.com/koltyakov/expose/internal/releasesign.KeysJSON={{ .Env.RELEASE_SIGNING_PUBLIC_KEYS }}'
+    hooks:
+      post:
+        - 'bash scripts/use-signed-darwin.sh "{{ .Os }}" "{{ .Arch }}" "{{ .Path }}" "{{ .IsSnapshot }}"'
 
 archives:
   - id: default

@@ -1,8 +1,12 @@
 # Release signing
 
-Expose uses the same key-custody approach as BBX: a JSON map of public Ed25519
+Expose authenticates updates using a JSON map of public Ed25519
 keys pinned into each build, and a separate PKCS#8 PEM private key used only
-for publishing. There is no certificate and no external verifier in the binary.
+for publishing. [Developer ID signing and notarization](macos-signing.md) are
+separate from the updater's trust checks. Manual Release runs only rehearse
+macOS signing. On release pushes GoReleaser replaces its Darwin build outputs
+with the verified, notarized binaries before archiving. The Ed25519 signature
+covers checksums of the resulting archives.
 
 ## GitHub configuration
 

@@ -18,8 +18,11 @@ import (
 // full-duplex 200 that streams while it reads. Response headers never cut the
 // upload short. Only after the final response has been relayed in full does
 // the handler stop forwarding, allow a bounded drain, and interrupt the read.
-// The goroutine is always joined before the handler returns, so neither the
-// request body nor a tunnel stream is used after the handler ends.
+// The request body is never used after the handler ends. finish joins the
+// goroutine before the handler returns. Once the whole body has been read and
+// closed, only tunnel writes remain: a handler that owns its tunnel exclusively
+// may instead handOff those writes, so a peer that answered as soon as it read
+// the end marker does not cost a reusable tunnel.
 
 const (
 	// uploadDrainTimeout bounds how long an HTTP/1 visitor may keep sending
@@ -59,6 +62,13 @@ type requestUpload struct {
 
 	mu  sync.Mutex
 	err error
+	// tail is set once the body was read to EOF and closed: from then on
+	// the goroutine only writes the tunnel and never touches the request.
+	tail bool
+	// ended is set after onEnd ran; settle, registered by handOff before
+	// that, then runs on the upload goroutine.
+	ended  bool
+	settle func(completed bool)
 }
 
 // startRequestUpload streams the rest of r.Body after the streamed request
@@ -80,7 +90,6 @@ func (s *Server) startRequestUpload(
 	_ = rc.EnableFullDuplex()
 	u := &requestUpload{r: r, rc: rc, done: make(chan struct{}), interruptTunnel: interruptTunnel}
 	go func() {
-		defer close(u.done)
 		err := u.streamRequestBody(reqID, writeMsg, writeChunk)
 		u.mu.Lock()
 		u.err = err
@@ -88,8 +97,48 @@ func (s *Server) startRequestUpload(
 		if onEnd != nil {
 			onEnd(err)
 		}
+		u.mu.Lock()
+		u.ended = true
+		settle := u.settle
+		u.mu.Unlock()
+		close(u.done)
+		if settle != nil {
+			settle(err == nil)
+		}
 	}()
 	return u
+}
+
+// enterTail records that the body was read in full and closed, so the
+// remaining tunnel writes may be handed off.
+func (u *requestUpload) enterTail() {
+	u.mu.Lock()
+	u.tail = true
+	u.mu.Unlock()
+}
+
+// handOff lets an upload that is past the visitor's body finish its tunnel
+// writes after the handler returns, instead of interrupting them. It succeeds
+// only in that state: the request body is already closed and nothing but the
+// tunnel is still in use. settle then runs on the upload goroutine once the
+// writes end, with whether the end marker was sent, and becomes the tunnel's
+// only remaining user. The caller must not touch the tunnel after a true
+// return. Each tunnel write must carry its own deadline, which bounds a write
+// that never completes.
+//
+// It returns false, changing nothing, while the visitor's body is still being
+// read or once the upload has ended; the caller then uses finish as usual.
+func (u *requestUpload) handOff(settle func(completed bool)) bool {
+	if u == nil || settle == nil {
+		return false
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if !u.tail || u.ended {
+		return false
+	}
+	u.settle = settle
+	return true
 }
 
 // failure reports why the upload failed before it was stopped. It returns nil

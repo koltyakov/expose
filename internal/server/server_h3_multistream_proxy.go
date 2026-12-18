@@ -45,6 +45,18 @@ func (s *Server) proxyPublicHTTPH3MultiStream(w http.ResponseWriter, r *http.Req
 		if !stopCancel() {
 			<-cancelDone // Do not return a worker while its reset is in flight.
 		}
+		// The response is complete. If only the upload's final tunnel frames
+		// remain, the peer may already have read them: let them finish and
+		// requeue the worker from the upload goroutine, instead of
+		// interrupting a successful upload. A stuck write fails at its
+		// deadline and the worker is closed.
+		if requeue && r.Context().Err() == nil && upload.handOff(func(completed bool) {
+			if !completed || !sess.addH3Worker(stream) {
+				closeH3Stream(stream)
+			}
+		}) {
+			return
+		}
 		upload.finish(false)
 		if requeue && upload.completed() && r.Context().Err() == nil {
 			if !sess.addH3Worker(stream) {
@@ -158,7 +170,13 @@ func (s *Server) proxyPublicHTTPH3MultiStream(w http.ResponseWriter, r *http.Req
 			_, _ = w.Write(b)
 		}
 	}
-	finishUploadAfterResponse(w, r, normalizeUpstreamStatus(resp.Status), upload)
+	if status := normalizeUpstreamStatus(resp.Status); drainUploadOnFinish(w, r, status) {
+		// HTTP/1: let the visitor finish sending within the drain bound.
+		finishUploadAfterResponse(w, r, status, upload)
+	} else if upload != nil {
+		// The deferred cleanup stops the upload or hands off its tail.
+		flushResponse(w)
+	}
 	s.queueDomainTouch(route.Domain.ID)
 }
 

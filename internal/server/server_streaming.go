@@ -135,24 +135,35 @@ func (s *Server) sendRequestHead(reqID string, r *http.Request, headers map[stri
 // a bounded remainder so the visitor's connection can be reused. A
 // multiplexed body is left for the server to reset after the handler: closing
 // an HTTP/3 body early sends STOP_SENDING ahead of the response's end.
+//
+// A body read to EOF is closed at once, before its last frames are written.
+// From there on (the upload's tail) the request is not used again, which lets
+// requestUpload.handOff leave those writes running past the handler.
 func (u *requestUpload) streamRequestBody(reqID string, writeMsg func(tunnelproto.Message) error, writeChunk func([]byte) error) (err error) {
-	r := u.r
+	body, contentLength, http1 := u.r.Body, u.r.ContentLength, u.r.ProtoMajor == 1
+	bodyClosed := false
 	defer func() {
-		if !errors.Is(err, errUploadStopped) || r.ProtoMajor == 1 {
-			_ = r.Body.Close()
+		if !bodyClosed && (!errors.Is(err, errUploadStopped) || http1) {
+			_ = body.Close()
 		}
 	}()
 	chunkBufRef, chunkBuf := getPooledBuf(&requestStreamChunkPool, streamingChunkSize)
 	defer requestStreamChunkPool.Put(chunkBufRef)
 	var sent int64
 	for {
-		cn, readErr := r.Body.Read(chunkBuf)
+		cn, readErr := body.Read(chunkBuf)
 		eof := errors.Is(readErr, io.EOF)
 		if eof {
 			u.bodyEOF.Store(true)
 		}
 		if u.stopped.Load() {
 			return errUploadStopped
+		}
+		if eof {
+			// The whole body is in; a body at EOF has nothing left to reset.
+			_ = body.Close()
+			bodyClosed = true
+			u.enterTail()
 		}
 		if cn > 0 {
 			sent += int64(cn)
@@ -162,7 +173,7 @@ func (u *requestUpload) streamRequestBody(reqID string, writeMsg func(tunnelprot
 		}
 		if readErr != nil {
 			if eof {
-				if r.ContentLength > 0 && sent != r.ContentLength {
+				if contentLength > 0 && sent != contentLength {
 					return io.ErrUnexpectedEOF
 				}
 				break

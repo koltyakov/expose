@@ -161,7 +161,9 @@ func TestH3PublicFullDuplexUploadCompletesAndRequeues(t *testing.T) {
 			if received.String() != "abcdabcdabcd" || rr.Code != http.StatusOK || rr.Body.String() != "ABCDABCDABCD" {
 				t.Fatalf("received=%q status=%d body=%q", received.String(), rr.Code, rr.Body.String())
 			}
-			if sess.h3StreamPool.idle() != 1 {
+			// The upload goroutine requeues the worker once its end marker
+			// write returns, which may follow the handler.
+			if _, err := sess.h3StreamPool.acquire(t.Context(), 5*time.Second); err != nil {
 				t.Fatal("completed full-duplex worker was not requeued")
 			}
 		})

@@ -16,7 +16,7 @@ func TestPublishedSiteResult(t *testing.T) {
 	for _, color := range []bool{false, true} {
 		var out bytes.Buffer
 		site := domain.PublishedSite{Hostname: "shitwind.firebp.com", ExpiresAt: &expires}
-		if err := writePublishedSiteResult(&out, site, color); err != nil {
+		if err := writePublishedSiteResult(&out, site, "", color); err != nil {
 			t.Fatal(err)
 		}
 		text := out.String()
@@ -40,7 +40,7 @@ func TestPublishedSiteResult(t *testing.T) {
 
 func TestPublishedSiteResultWithoutExpiry(t *testing.T) {
 	var out bytes.Buffer
-	if err := writePublishedSiteResult(&out, domain.PublishedSite{Hostname: "docs.example.com"}, false); err != nil {
+	if err := writePublishedSiteResult(&out, domain.PublishedSite{Hostname: "docs.example.com"}, "", false); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "Expires     No expiry") {
@@ -50,7 +50,7 @@ func TestPublishedSiteResultWithoutExpiry(t *testing.T) {
 
 func TestPublishedSiteResultSanitizesHostname(t *testing.T) {
 	var out bytes.Buffer
-	if err := writePublishedSiteResult(&out, domain.PublishedSite{Hostname: "docs.example.com\x1b[2J\n"}, false); err != nil {
+	if err := writePublishedSiteResult(&out, domain.PublishedSite{Hostname: "docs.example.com\x1b[2J\n"}, "", false); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(out.String(), "\x1b") || strings.Count(out.String(), "\n") != 6 {
@@ -64,7 +64,7 @@ func (w pubResultFailWriter) Write([]byte) (int, error) { return 0, w.err }
 
 func TestPublishedSiteResultWriteError(t *testing.T) {
 	want := errors.New("write failed")
-	if err := writePublishedSiteResult(pubResultFailWriter{want}, domain.PublishedSite{Hostname: "docs.example.com"}, false); !errors.Is(err, want) {
+	if err := writePublishedSiteResult(pubResultFailWriter{want}, domain.PublishedSite{Hostname: "docs.example.com"}, "", false); !errors.Is(err, want) {
 		t.Fatalf("write error: %v, want %v", err, want)
 	}
 }

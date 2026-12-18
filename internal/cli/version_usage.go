@@ -24,6 +24,7 @@ Usage:
                                         incremental uploads by default, --full uploads all files without comparison
                                         --watch republishes local changes and shows live hosting stats
                                         --watch --staged publishes only Git-staged changes
+                                        --root publishes to the base domain itself (service admin keys only)
   expose pub list                      List your published sites
   expose pub connect <dir>             Show live stats for a published folder
   expose pub connect --domain=docs     Show live stats for a published subdomain
@@ -45,6 +46,7 @@ Usage:
   expose apikey create --name NAME      Create a new API key
   expose apikey list                    List all API keys
   expose apikey revoke --id=ID          Revoke an API key
+  expose apikey set-admin --id=ID       Grant the service admin role (--admin=false removes it)
   expose update                         Update to the latest release (--check, --yes)
   expose version                        Print the local binary's version
   expose help                           Show this help

@@ -19,6 +19,9 @@ func (s *Server) hostnameConflict(ctx context.Context, keyID, host string) error
 			for _, site := range sites {
 				if site.Hostname == host && site.APIKeyID == keyID {
 					label := strings.TrimSuffix(host, "."+normalizeHost(s.cfg.BaseDomain))
+					if s.isRootSiteHost(host) {
+						label = RootSiteLabel
+					}
 					return fmt.Errorf("%w: %s is a published site (expose pub) owned by your API key; delete it with `expose pub delete --domain=%s` on this server to release the hostname", sqlite.ErrHostnameInUse, host, label)
 				}
 			}

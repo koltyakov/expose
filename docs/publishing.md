@@ -43,6 +43,24 @@ Use `expose pub delete --domain=docs --json` for scripts. Success returns `{"sub
 
 Publishing records a hash of the source folder's canonical absolute path and machine identity. Deleting by folder looks up that identifier on the selected server under your API key. Folder contents may have changed since publishing. If multiple publications match the folder, select one with `--domain`. Use `--domain` from another machine, if the folder was moved or removed, or for older publications without a folder identifier. Provide either a folder or `--domain`, not both.
 
+### Root site
+
+A [service admin key](api-keys.md#service-admin-keys) can publish a site at the base domain itself, for example `https://example.com`:
+
+```bash
+expose pub ./dist --root
+# Same as:
+expose pub ./dist --domain=@
+expose pub connect --root
+expose pub delete --root
+```
+
+Other keys receive HTTP `403`. A plain `--domain=example.com` still means the nested subdomain `example.com.example.com`.
+
+Without `--ttl`, the root site never expires. An explicit `--ttl` applies as usual. The role is checked against the final hostname on every upload, including updates selected by folder, so removing a key's admin role stops it from updating the root site. Service APIs under `/_expose/` keep working on the base domain, and the WAF, rate limits, and certificate handling match other published sites. The base domain must be covered by your certificate. Wildcard certificates do not cover their own apex; see [TLS modes](tls-modes.md).
+
+`expose pub list` and `expose list` show the root site as `@`.
+
 ### Hostnames and expiry
 
 Without `--domain`, the server generates a random hashed subdomain on the first publication. Publishing the same folder again reuses its existing hostname. With `--domain=docs`, the site uses `docs.<server-base-domain>`, following the same convention as `expose http 3000 --domain=docs`. Publishing to that domain again replaces the site owned by your API key. After stopping a tunnel, you can publish to its hostname using the same API key. Publishing replaces the stopped tunnel's reservation and invalidates its old sessions and connection tokens. A hostname reserved by another API key or by a connected tunnel cannot be claimed.
@@ -237,7 +255,7 @@ All endpoints require `Authorization: Bearer <API-key>`.
 
 | Method | Path | Operation |
 | --- | --- | --- |
-| `POST` | `/_expose/v1/sites?domain=docs&ttl=24h&ws=true` | Upload a gzip-compressed tar body. All query parameters are optional; `ws` defaults to false |
+| `POST` | `/_expose/v1/sites?domain=docs&ttl=24h&ws=true` | Upload a gzip-compressed tar body. All query parameters are optional; `ws` defaults to false. `domain=@` selects the root site and requires a service admin key |
 | `GET` | `/_expose/v1/sites/files?domain=docs` | List owned file paths, SHA-256 checksums, and sizes, with a publication revision in `ETag`. Use `source_id` instead of `domain` to select by folder |
 | `POST` | `/_expose/v1/sites?domain=docs&incremental=true` | Upload a gzip-compressed delta archive with `If-Match` set to the file listing's `ETag` |
 | `GET` | `/_expose/v1/sites` | List sites owned by the key |

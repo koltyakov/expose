@@ -178,7 +178,7 @@ func watchPublishedSite(parent context.Context, client *http.Client, opts pubUpl
 			return err
 		}
 	} else {
-		if err := writePublishedSiteResult(out, initial.Site, interactive && os.Getenv("NO_COLOR") == ""); err != nil {
+		if err := writePublishedSiteResult(out, initial.Site, opts.Server, interactive && os.Getenv("NO_COLOR") == ""); err != nil {
 			return err
 		}
 		if _, err := fmt.Fprintf(out, "Watching %s for local changes. Ctrl+C stops watching; the site stays hosted.\n", config.SanitizeTerminalString(opts.Folder)); err != nil {

@@ -56,6 +56,20 @@ expose apikey set-limit --id=<KEY_ID> --tunnel-limit 10
 
 Use `--tunnel-limit -1` to remove the limit (unlimited).
 
+## Service admin keys
+
+A service admin key can manage operator-owned resources. Currently this means publishing the [root site](publishing.md#root-site) at the base domain itself, for example `https://example.com`. Ordinary keys cannot claim the base domain.
+
+Create an admin key, or grant or remove the role on an existing one:
+
+```bash
+expose apikey create --name ops --admin
+expose apikey set-admin --id=<KEY_ID>
+expose apikey set-admin --id=<KEY_ID> --admin=false
+```
+
+`expose apikey list` shows `admin=true` for admin keys. Revoked keys lose the role and cannot be changed. Removing the role blocks further root-site updates from that key; the owner can still delete an existing root site.
+
 ## List keys
 
 ```bash

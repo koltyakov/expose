@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -18,7 +20,7 @@ const defaultTunnelLimit = 50
 
 func runAPIKeyAdmin(ctx context.Context, args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: expose apikey <create|list|revoke|set-limit> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: expose apikey <create|list|revoke|set-limit|set-admin> [flags]")
 		return 2
 	}
 	switch args[0] {
@@ -30,6 +32,8 @@ func runAPIKeyAdmin(ctx context.Context, args []string) int {
 		return runAPIKeyRevoke(ctx, args[1:])
 	case "set-limit":
 		return runAPIKeySetLimit(ctx, args[1:])
+	case "set-admin":
+		return runAPIKeySetAdmin(ctx, args[1:])
 	default:
 		fmt.Fprintln(os.Stderr, "unknown apikey command:", args[0])
 		return 2
@@ -52,10 +56,12 @@ func runAPIKeyCreate(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("apikey-create", flag.ContinueOnError)
 	var dbPath, name, pepper string
 	var tunnelLimit int
+	var admin bool
 	fs.StringVar(&dbPath, "db", defaultDBPath(), "sqlite db path")
 	fs.StringVar(&name, "name", "default", "key label")
 	fs.StringVar(&pepper, "api-key-pepper", envOr("EXPOSE_API_KEY_PEPPER", ""), "hash pepper override")
 	fs.IntVar(&tunnelLimit, "tunnel-limit", defaultTunnelLimit, "max active tunnels for this key (-1 = unlimited)")
+	fs.BoolVar(&admin, "admin", false, "service admin key: may publish the base-domain (root) site")
 	if err := parseAPIKeyFlags(fs, args); err != nil {
 		return flagParseExitCode(err, "")
 	}
@@ -87,10 +93,22 @@ func runAPIKeyCreate(ctx context.Context, args []string) int {
 		fmt.Fprintln(os.Stderr, "create key:", err)
 		return 1
 	}
+	if admin {
+		if err := store.SetAPIKeyAdmin(ctx, rec.ID, true); err != nil {
+			// The key exists but is not an admin; revoke it rather than hand
+			// out a key with a role the operator did not ask for.
+			_ = store.RevokeAPIKey(ctx, rec.ID)
+			fmt.Fprintln(os.Stderr, "create key: grant admin:", err)
+			return 1
+		}
+	}
 	fmt.Println("id:", rec.ID)
 	fmt.Println("name:", rec.Name)
 	fmt.Println("api_key:", plain)
 	fmt.Println("tunnel_limit:", formatTunnelLimit(rec.TunnelLimit))
+	if admin {
+		fmt.Println("admin: true")
+	}
 	return 0
 }
 
@@ -118,7 +136,7 @@ func runAPIKeyList(ctx context.Context, args []string) int {
 		if k.RevokedAt != nil {
 			revoked = "true"
 		}
-		fmt.Printf("%s\t%s\trevoked=%s\ttunnel_limit=%s\tcreated=%s\n", k.ID, k.Name, revoked, formatTunnelLimit(k.TunnelLimit), k.CreatedAt.Format("2006-01-02T15:04:05Z"))
+		fmt.Printf("%s\t%s\trevoked=%s\ttunnel_limit=%s\tadmin=%t\tcreated=%s\n", k.ID, k.Name, revoked, formatTunnelLimit(k.TunnelLimit), k.Admin, k.CreatedAt.Format("2006-01-02T15:04:05Z"))
 	}
 	return 0
 }
@@ -206,6 +224,39 @@ func runAPIKeySetLimit(ctx context.Context, args []string) int {
 		return 1
 	}
 	fmt.Printf("updated key %s: tunnel_limit=%s\n", id, formatTunnelLimit(tunnelLimit))
+	return 0
+}
+
+func runAPIKeySetAdmin(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("apikey-set-admin", flag.ContinueOnError)
+	var dbPath, id string
+	var admin bool
+	fs.StringVar(&dbPath, "db", defaultDBPath(), "sqlite db path")
+	fs.StringVar(&id, "id", "", "key id")
+	fs.BoolVar(&admin, "admin", true, "grant (true) or remove (false) the service admin role")
+	if err := parseAPIKeyFlags(fs, args); err != nil {
+		return flagParseExitCode(err, "")
+	}
+	if id == "" {
+		fmt.Fprintln(os.Stderr, "missing --id")
+		return 2
+	}
+
+	store, code := openSQLiteStoreOrExit(dbPath)
+	if code != 0 {
+		return code
+	}
+	defer func() { _ = store.Close() }()
+
+	if err := store.SetAPIKeyAdmin(ctx, id, admin); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			fmt.Fprintln(os.Stderr, "set admin: no active key with id", id)
+			return 1
+		}
+		fmt.Fprintln(os.Stderr, "set admin:", err)
+		return 1
+	}
+	fmt.Printf("updated key %s: admin=%t\n", id, admin)
 	return 0
 }
 

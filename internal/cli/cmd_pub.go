@@ -53,7 +53,7 @@ func pubCommand(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("pub "+action, flag.ContinueOnError)
 	if action == "delete" || action == "connect" {
 		fs.Usage = func() {
-			_, _ = fmt.Fprintf(fs.Output(), "Usage: expose pub %s <folder> | --domain=<subdomain> [--profile NAME] [--server URL] [--api-key KEY] [--json]\n", action)
+			_, _ = fmt.Fprintf(fs.Output(), "Usage: expose pub %s <folder> | --domain=<subdomain> | --root [--profile NAME] [--server URL] [--api-key KEY] [--json]\n", action)
 			if action == "connect" {
 				_, _ = fmt.Fprintln(fs.Output(), "Show live hosting stats. Ctrl+C disconnects and leaves the site hosted. --json streams snapshots as NDJSON.")
 			} else {
@@ -70,10 +70,12 @@ func pubCommand(ctx context.Context, args []string) error {
 	var watch bool
 	var staged bool
 	var ws bool
+	var root bool
 	fs.StringVar(&cfg.Profile, "profile", "", "Saved login profile (default when omitted)")
 	fs.StringVar(&cfg.ServerURL, "server", cfg.ServerURL, "Server URL")
 	fs.StringVar(&cfg.APIKey, "api-key", cfg.APIKey, "API key")
-	fs.StringVar(&name, "domain", "", "Public subdomain label; defaults to a persistent random hash")
+	fs.StringVar(&name, "domain", "", "Public subdomain label, or @ for the base domain; defaults to a persistent random hash")
+	fs.BoolVar(&root, "root", false, "Target the server's base domain itself, same as --domain=@ (service admin keys only)")
 	fs.DurationVar(&ttl, "ttl", 0, "Delete the site after this duration, e.g. 24h; defaults to 7 days on the server")
 	fs.BoolVar(&jsonOutput, "json", false, "Print JSON")
 	fs.BoolVar(&full, "full", false, "Upload all public files without fetching a file list or comparing checksums")
@@ -82,6 +84,12 @@ func pubCommand(ctx context.Context, args []string) error {
 	fs.BoolVar(&ws, "ws", false, "Inject a WebSocket heartbeat to track open pages in hosting stats")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if root {
+		if trimmed := strings.TrimSpace(name); trimmed != "" && trimmed != rootSiteLabel {
+			return fmt.Errorf("--root selects the base domain; do not combine it with --domain=%s", trimmed)
+		}
+		name = rootSiteLabel
 	}
 	if action == "list" {
 		if fs.NArg() != 0 {
@@ -119,12 +127,14 @@ func pubCommand(ctx context.Context, args []string) error {
 	}
 	if name != "" {
 		name = strings.ToLower(strings.TrimSpace(name))
+	}
+	if name != "" && name != rootSiteLabel {
 		if err := config.ValidateTunnelSubdomain(name); err != nil {
 			return err
 		}
 	}
 	if action == "list" && name != "" {
-		return fmt.Errorf("--domain is not supported when listing")
+		return fmt.Errorf("--domain and --root are not supported when listing")
 	}
 	var sourceID string
 	if action == "upload" || ((action == "delete" || action == "connect") && fs.NArg() == 1) {
@@ -156,7 +166,7 @@ func pubCommand(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		name, _, _ = strings.Cut(site.Hostname, ".")
+		name = publishedSiteLabel(site.Hostname, server)
 		siteTarget = site.ID
 	}
 	if action == "connect" {
@@ -192,7 +202,7 @@ func pubCommand(ctx context.Context, args []string) error {
 		if jsonOutput {
 			return newPubJSONEncoder().Encode(result.Site)
 		}
-		return writePublishedSiteResult(os.Stdout, result.Site, term.IsTerminal(int(os.Stdout.Fd())) && os.Getenv("NO_COLOR") == "")
+		return writePublishedSiteResult(os.Stdout, result.Site, server, term.IsTerminal(int(os.Stdout.Fd())) && os.Getenv("NO_COLOR") == "")
 	}
 	method := http.MethodGet
 	if action == "delete" {
@@ -239,8 +249,7 @@ func pubCommand(ctx context.Context, args []string) error {
 		if site.ExpiresAt != nil {
 			expiry = "expires " + site.ExpiresAt.Format(time.RFC3339)
 		}
-		subdomain, _, _ := strings.Cut(site.Hostname, ".")
-		fmt.Printf("%s  %s  %s\n", subdomain, publishedSiteURL(site), expiry)
+		fmt.Printf("%s  %s  %s\n", publishedSiteLabel(site.Hostname, server), publishedSiteURL(site), expiry)
 	}
 	return nil
 }

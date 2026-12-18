@@ -360,6 +360,11 @@ DROP INDEX IF EXISTS idx_tunnels_domain_id;
 CREATE INDEX IF NOT EXISTS idx_domains_api_key ON domains(api_key_id);`)
 		return err
 	}},
+	// Service admin keys may manage operator-owned resources such as the
+	// base-domain (root) site. Existing keys stay ordinary.
+	{version: 16, name: "api_keys_admin", apply: func(ctx context.Context, tx *sql.Tx) error {
+		return ensureColumn(ctx, tx, "api_keys", "is_admin", `ALTER TABLE api_keys ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0`)
+	}},
 }
 
 func applyTemporaryDomainActivityMigration(ctx context.Context, tx *sql.Tx) error {

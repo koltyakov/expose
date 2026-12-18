@@ -71,6 +71,9 @@ func writeExposureList(out io.Writer, exposures []domain.Exposure, baseDomain st
 			host = strings.TrimPrefix(e.URL, "https://")
 		}
 		name := strings.TrimSuffix(netutil.NormalizeHost(host), "."+netutil.NormalizeHost(baseDomain))
+		if base := netutil.NormalizeHost(baseDomain); base != "" && netutil.NormalizeHost(host) == base {
+			name = rootSiteLabel
+		}
 		r := row{cells: [5]string{name, kind, marker + " " + status, exposureLastSeen(e.LastActiveAt, now), expires}, statusCode: statusCode}
 		for i := range r.cells {
 			r.cells[i] = config.SanitizeTerminalString(r.cells[i])

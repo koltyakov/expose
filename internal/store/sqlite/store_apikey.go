@@ -37,7 +37,7 @@ VALUES(?, ?, ?, ?, NULL, ?)`, k.ID, k.Name, k.KeyHash, k.CreatedAt, k.TunnelLimi
 
 func (s *Store) ListAPIKeys(ctx context.Context) ([]domain.APIKey, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, name, key_hash, created_at, revoked_at, tunnel_limit
+SELECT id, name, key_hash, created_at, revoked_at, tunnel_limit, is_admin
 FROM api_keys
 ORDER BY created_at DESC`)
 	if err != nil {
@@ -49,7 +49,7 @@ ORDER BY created_at DESC`)
 	for rows.Next() {
 		var k domain.APIKey
 		var revoked sql.NullTime
-		if err := rows.Scan(&k.ID, &k.Name, &k.KeyHash, &k.CreatedAt, &revoked, &k.TunnelLimit); err != nil {
+		if err := rows.Scan(&k.ID, &k.Name, &k.KeyHash, &k.CreatedAt, &revoked, &k.TunnelLimit, &k.Admin); err != nil {
 			return nil, err
 		}
 		if revoked.Valid {
@@ -127,6 +127,31 @@ func (s *Store) GetAPIKeyTunnelLimit(ctx context.Context, keyID string) (int, er
 // SetAPIKeyTunnelLimit updates the per-key tunnel limit. Use -1 for unlimited.
 func (s *Store) SetAPIKeyTunnelLimit(ctx context.Context, keyID string, limit int) error {
 	res, err := s.execWithSQLiteBusyRetry(ctx, `UPDATE api_keys SET tunnel_limit = ? WHERE id = ?`, limit, keyID)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// IsAPIKeyAdmin reports whether an active key is a service admin. Revoked or
+// unknown keys return sql.ErrNoRows.
+func (s *Store) IsAPIKeyAdmin(ctx context.Context, keyID string) (bool, error) {
+	var admin bool
+	err := s.db.QueryRowContext(ctx, `SELECT is_admin FROM api_keys WHERE id = ? AND revoked_at IS NULL`, keyID).Scan(&admin)
+	return admin, err
+}
+
+// SetAPIKeyAdmin grants or removes the service admin role. Revoked keys
+// cannot be changed.
+func (s *Store) SetAPIKeyAdmin(ctx context.Context, keyID string, admin bool) error {
+	res, err := s.execWithSQLiteBusyRetry(ctx, `UPDATE api_keys SET is_admin = ? WHERE id = ? AND revoked_at IS NULL`, admin, keyID)
 	if err != nil {
 		return err
 	}

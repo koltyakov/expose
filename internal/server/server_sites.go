@@ -46,15 +46,57 @@ func (s *Server) publishDir() string {
 	return s.cfg.DBPath + ".sites"
 }
 
+// RootSiteLabel selects the base domain itself (https://example.com) as a
+// publication target. Only service admin keys may publish there.
+const RootSiteLabel = "@"
+
+// adminKeyStore reports the service admin role of an active API key.
+type adminKeyStore interface {
+	IsAPIKeyAdmin(ctx context.Context, keyID string) (bool, error)
+}
+
 func (s *Server) publishedHostname(label string) (string, error) {
 	label = strings.ToLower(strings.TrimSpace(label))
 	if label == "" {
 		return "", fmt.Errorf("domain is required")
 	}
+	if label == RootSiteLabel {
+		base := normalizeHost(s.cfg.BaseDomain)
+		if base == "" {
+			return "", fmt.Errorf("server has no base domain for a root site")
+		}
+		return base, nil
+	}
 	if err := config.ValidateTunnelSubdomain(label); err != nil {
 		return "", err
 	}
 	return label + "." + normalizeHost(s.cfg.BaseDomain), nil
+}
+
+func (s *Server) isRootSiteHost(host string) bool {
+	base := normalizeHost(s.cfg.BaseDomain)
+	return base != "" && host == base
+}
+
+// authorizeRootSite rejects publishing the base-domain site with a key that
+// is not an active service admin. It writes the response and reports false
+// when the request must stop.
+func (s *Server) authorizeRootSite(w http.ResponseWriter, r *http.Request, key string) bool {
+	st, ok := s.store.(adminKeyStore)
+	if !ok {
+		http.Error(w, "root site publishing unavailable", http.StatusForbidden)
+		return false
+	}
+	admin, err := st.IsAPIKeyAdmin(r.Context(), key)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		s.siteError(w, err)
+		return false
+	}
+	if !admin {
+		http.Error(w, "only a service admin API key can publish the root site", http.StatusForbidden)
+		return false
+	}
+	return true
 }
 
 func (s *Server) handleSites(w http.ResponseWriter, r *http.Request) {
@@ -186,7 +228,10 @@ func (s *Server) uploadSite(w http.ResponseWriter, r *http.Request, st siteStore
 		http.Error(w, "incremental publishing requires domain or source_id", http.StatusBadRequest)
 		return
 	}
-	ttl := 7 * 24 * time.Hour
+	// Without an explicit ttl, sites expire after 7 days; the operator-owned
+	// root site does not expire. The choice waits for the final hostname.
+	var ttl time.Duration
+	ttlSet := false
 	if raw := r.URL.Query().Get("ttl"); raw != "" {
 		var err error
 		ttl, err = time.ParseDuration(raw)
@@ -194,6 +239,7 @@ func (s *Server) uploadSite(w http.ResponseWriter, r *http.Request, st siteStore
 			http.Error(w, "ttl must be a positive duration", http.StatusBadRequest)
 			return
 		}
+		ttlSet = true
 	}
 	var random [16]byte
 	if _, err := rand.Read(random[:]); err != nil {
@@ -212,6 +258,9 @@ func (s *Server) uploadSite(w http.ResponseWriter, r *http.Request, st siteStore
 	}
 	if _, reserved := s.bypasses[host]; reserved {
 		http.Error(w, s.hostnameConflict(r.Context(), key, host).Error(), http.StatusConflict)
+		return
+	}
+	if s.isRootSiteHost(host) && !s.authorizeRootSite(w, r, key) {
 		return
 	}
 	releaseUpload, rejectionStatus := s.siteUploads.acquire(key, s.cfg.PublishMaxConcurrentUploads, s.cfg.PublishMaxConcurrentUploadsPerKey)
@@ -280,11 +329,8 @@ func (s *Server) uploadSite(w http.ResponseWriter, r *http.Request, st siteStore
 		http.Error(w, "invalid site archive: "+err.Error(), status)
 		return
 	}
-	site := domain.PublishedSite{ID: id, ContentID: id, APIKeyID: key, SourceID: sourceID, Hostname: host, WS: ws, CreatedAt: time.Now().UTC()}
-	if ttl > 0 {
-		expires := site.CreatedAt.Add(ttl)
-		site.ExpiresAt = &expires
-	}
+	publishedAt := time.Now().UTC()
+	site := domain.PublishedSite{ID: id, ContentID: id, APIKeyID: key, SourceID: sourceID, Hostname: host, WS: ws, CreatedAt: publishedAt}
 	selectorHost := host
 	if r.URL.Query().Get("domain") == "" {
 		selectorHost = ""
@@ -369,6 +415,20 @@ func (s *Server) uploadSite(w http.ResponseWriter, r *http.Request, st siteStore
 	if _, reserved := s.bypasses[site.Hostname]; reserved {
 		http.Error(w, s.hostnameConflict(r.Context(), key, site.Hostname).Error(), http.StatusConflict)
 		return
+	}
+	rootSite := s.isRootSiteHost(site.Hostname)
+	// A folder-selected update can resolve to the root site; recheck the
+	// role against the final hostname so a demoted key cannot keep it.
+	if rootSite && !s.authorizeRootSite(w, r, key) {
+		return
+	}
+	switch {
+	case ttlSet:
+		expires := publishedAt.Add(ttl)
+		site.ExpiresAt = &expires
+	case !rootSite:
+		expires := publishedAt.Add(7 * 24 * time.Hour)
+		site.ExpiresAt = &expires
 	}
 	final := filepath.Join(s.publishDir(), id)
 	if err := os.Rename(dir, final); err != nil {

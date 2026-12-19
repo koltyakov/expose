@@ -97,6 +97,10 @@ func assertSitesLockFree(t *testing.T, srv *Server, label string) {
 	}
 	srv.sitesMu.Unlock()
 	site := publishRecoveryTestSite(t, srv, label, label)
+	// Serving this site starts a separate SQLite read. Let it finish before
+	// the fixture closes the store and removes the database directory.
+	tracker := srv.statsForSite(site.ID)
+	t.Cleanup(func() { waitVisitorsLoaded(t, tracker) })
 	if w := recoveryServe(srv, site.Hostname); w.Code != http.StatusOK || w.Body.String() != label {
 		t.Fatalf("unrelated publication: %d %q", w.Code, w.Body.String())
 	}

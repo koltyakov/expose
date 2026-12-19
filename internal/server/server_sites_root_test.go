@@ -146,6 +146,44 @@ func TestRootSitePublishingRequiresServiceAdmin(t *testing.T) {
 	}
 }
 
+func TestZeroSiteTTLRequiresServiceAdmin(t *testing.T) {
+	f := newSiteLookupFixture(t, config.ServerConfig{})
+	source := strings.Repeat("c", 64)
+	query := "source_id=" + source + "&ttl=0"
+	reject := func() {
+		t.Helper()
+		w := incrementalSiteRequest(f.srv, http.MethodPost, "/_expose/v1/sites?"+query, "owner", "", nil)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("non-admin zero TTL: %d %s", w.Code, w.Body.String())
+		}
+	}
+	reject()
+	if err := f.st.SetAPIKeyAdmin(f.ctx, f.owner.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	generated := f.upload("ttl=0s", "generated")
+	if generated.ExpiresAt != nil {
+		t.Fatalf("generated subdomain expires at %v", generated.ExpiresAt)
+	}
+	timed := f.upload("domain=docs&source_id="+source+"&ttl=1h", "timed")
+	permanent := f.upload(query, "permanent")
+	if permanent.ID != timed.ID || permanent.ExpiresAt != nil {
+		t.Fatalf("folder update failed to remove expiry: %+v", permanent)
+	}
+	if err := f.st.SetAPIKeyAdmin(f.ctx, f.owner.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	reject()
+	stored, err := f.st.FindPublishedSite(f.ctx, timed.Hostname)
+	if err != nil || stored.ExpiresAt != nil {
+		t.Fatalf("stored site after rejected update: %+v, %v", stored, err)
+	}
+	f.wantBody("rejected update", timed.Hostname, "permanent")
+	if updated := f.upload("domain=docs", "default"); updated.ID != timed.ID || updated.ExpiresAt == nil {
+		t.Fatalf("omitting ttl did not restore default expiry: %+v", updated)
+	}
+}
+
 func TestOrdinarySitesKeepDefaultExpiry(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "sites.db")

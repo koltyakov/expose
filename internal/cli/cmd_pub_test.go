@@ -57,14 +57,14 @@ func TestPubDeleteCLI(t *testing.T) {
 	}
 }
 
-func TestPubWSOption(t *testing.T) {
+func TestPubUploadOptions(t *testing.T) {
 	t.Chdir(t.TempDir())
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "index.html"), []byte("site"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	for _, full := range []bool{false, true} {
-		for _, ws := range []bool{false, true} {
+		for _, tc := range []struct{ ws, noExpiry bool }{{}, {ws: true}, {noExpiry: true}} {
 			posts := 0
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodGet {
@@ -73,11 +73,14 @@ func TestPubWSOption(t *testing.T) {
 					return
 				}
 				posts++
-				if got := r.URL.Query().Get("ws") == "true"; got != ws {
-					t.Errorf("WS option lost: want %v, query %s", ws, r.URL.RawQuery)
+				if got := r.URL.Query().Get("ws") == "true"; got != tc.ws {
+					t.Errorf("WS option lost: want %v, query %s", tc.ws, r.URL.RawQuery)
+				}
+				if q := r.URL.Query(); q.Has("ttl") != tc.noExpiry || (tc.noExpiry && q.Get("ttl") != "0s") {
+					t.Errorf("noExpiry=%v, query %s", tc.noExpiry, r.URL.RawQuery)
 				}
 				_, _ = io.Copy(io.Discard, r.Body)
-				_ = json.NewEncoder(w).Encode(domain.PublishedSite{ID: "site_test", Hostname: "docs.example.com", WS: ws})
+				_ = json.NewEncoder(w).Encode(domain.PublishedSite{ID: "site_test", Hostname: "docs.example.com", WS: tc.ws})
 			}))
 			original := http.DefaultTransport
 			http.DefaultTransport = server.Client().Transport
@@ -85,14 +88,17 @@ func TestPubWSOption(t *testing.T) {
 			if full {
 				args = append(args, "--full")
 			}
-			if ws {
+			if tc.ws {
 				args = append(args, "--ws")
+			}
+			if tc.noExpiry {
+				args = append(args, "--ttl=0")
 			}
 			err := pubCommand(context.Background(), args)
 			http.DefaultTransport = original
 			server.Close()
 			if err != nil || posts != 1 {
-				t.Fatalf("full=%v ws=%v: posts=%d err=%v", full, ws, posts, err)
+				t.Fatalf("full=%v options=%+v: posts=%d err=%v", full, tc, posts, err)
 			}
 		}
 	}
@@ -100,6 +106,12 @@ func TestPubWSOption(t *testing.T) {
 		if err := pubCommand(context.Background(), args); err == nil || !strings.Contains(err.Error(), "ws is only supported") {
 			t.Fatalf("unexpected error for %v: %v", args, err)
 		}
+	}
+	if err := pubCommand(t.Context(), []string{"list", "--ttl=0"}); err == nil || !strings.Contains(err.Error(), "ttl is only supported") {
+		t.Fatalf("list accepted a TTL or returned the wrong error: %v", err)
+	}
+	if err := pubCommand(t.Context(), []string{root, "--ttl=-1h"}); err == nil || !strings.Contains(err.Error(), "ttl must not be negative") {
+		t.Fatalf("unexpected negative TTL result: %v", err)
 	}
 }
 

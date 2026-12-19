@@ -201,7 +201,7 @@ func TestPublishedSiteLifecycle(t *testing.T) {
 	if err != nil || stored.SourceID != sourceID {
 		t.Fatalf("folder identifier not persisted: %+v, %v", stored, err)
 	}
-	for _, ttl := range []string{"-1h", "0", "invalid"} {
+	for _, ttl := range []string{"-1h", "-1", "infinite", "invalid"} {
 		w = request("POST", "/_expose/v1/sites?ttl="+ttl, "owner", archive.Bytes())
 		if w.Code != 400 {
 			t.Fatalf("invalid ttl %q: %d", ttl, w.Code)

@@ -76,7 +76,7 @@ func pubCommand(ctx context.Context, args []string) error {
 	fs.StringVar(&cfg.APIKey, "api-key", cfg.APIKey, "API key")
 	fs.StringVar(&name, "domain", "", "Public subdomain label, or @ for the base domain; defaults to a persistent random hash")
 	fs.BoolVar(&root, "root", false, "Target the server's base domain itself, same as --domain=@ (service admin keys only)")
-	fs.DurationVar(&ttl, "ttl", 0, "Delete the site after this duration, e.g. 24h; defaults to 7 days on the server")
+	fs.DurationVar(&ttl, "ttl", 0, "Site lifetime, e.g. 24h. Use 0 for no expiry (service admins only). Defaults to 7 days for subdomains and no expiry for the root site")
 	fs.BoolVar(&jsonOutput, "json", false, "Print JSON")
 	fs.BoolVar(&full, "full", false, "Upload all public files without fetching a file list or comparing checksums")
 	fs.BoolVar(&watch, "watch", false, "Watch local files, publish changes, and show live hosting stats")
@@ -104,10 +104,11 @@ func pubCommand(ctx context.Context, args []string) error {
 	} else if fs.NArg() != 1 {
 		return fmt.Errorf("expected a folder to publish")
 	}
-	if ttl < 0 || (cliFlagPassed(args, "ttl") && ttl == 0) {
-		return fmt.Errorf("ttl must be positive")
+	if ttl < 0 {
+		return fmt.Errorf("ttl must not be negative")
 	}
-	if action != "upload" && cliFlagPassed(args, "ttl") {
+	ttlSet := cliFlagPassed(args, "ttl")
+	if action != "upload" && ttlSet {
 		return fmt.Errorf("ttl is only supported when uploading")
 	}
 	if action != "upload" && cliFlagPassed(args, "full") {
@@ -173,7 +174,10 @@ func pubCommand(ctx context.Context, args []string) error {
 		return connectPublishedSite(ctx, client, endpoint, cfg.APIKey, siteTarget, os.Stdout, isInteractiveOutput(), jsonOutput, time.Second)
 	}
 	if action == "upload" {
-		opts := pubUploadOptions{Folder: fs.Arg(0), Endpoint: endpoint, Server: server, Key: cfg.APIKey, Name: name, SourceID: sourceID, TTL: ttl, Full: full, WS: ws}
+		opts := pubUploadOptions{Folder: fs.Arg(0), Endpoint: endpoint, Server: server, Key: cfg.APIKey, Name: name, SourceID: sourceID, Full: full, WS: ws}
+		if ttlSet {
+			opts.TTL = &ttl
+		}
 		var snapshot map[string]os.FileInfo
 		if watch {
 			opts.IgnoreNewEmpty = true

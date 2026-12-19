@@ -32,7 +32,7 @@ type APIKey struct {
 	CreatedAt   time.Time
 	RevokedAt   *time.Time
 	TunnelLimit int  // max active tunnels; -1 = unlimited
-	Admin       bool // service admin: may publish the base-domain (root) site
+	Admin       bool // service admin: may publish the root site and sites without expiry
 }
 
 // Domain represents a registered subdomain record (temporary or permanent).

@@ -78,13 +78,15 @@ func (s *Server) isRootSiteHost(host string) bool {
 	return base != "" && host == base
 }
 
-// authorizeRootSite rejects publishing the base-domain site with a key that
-// is not an active service admin. It writes the response and reports false
-// when the request must stop.
-func (s *Server) authorizeRootSite(w http.ResponseWriter, r *http.Request, key string) bool {
+// Only active service admins may publish the root site or disable expiry.
+func (s *Server) authorizeSiteUpload(w http.ResponseWriter, r *http.Request, key, host string, noExpiry bool) bool {
+	root := s.isRootSiteHost(host)
+	if !root && !noExpiry {
+		return true
+	}
 	st, ok := s.store.(adminKeyStore)
 	if !ok {
-		http.Error(w, "root site publishing unavailable", http.StatusForbidden)
+		http.Error(w, "service admin role unavailable", http.StatusForbidden)
 		return false
 	}
 	admin, err := st.IsAPIKeyAdmin(r.Context(), key)
@@ -93,7 +95,11 @@ func (s *Server) authorizeRootSite(w http.ResponseWriter, r *http.Request, key s
 		return false
 	}
 	if !admin {
-		http.Error(w, "only a service admin API key can publish the root site", http.StatusForbidden)
+		message := "only a service admin API key can publish without expiry"
+		if root {
+			message = "only a service admin API key can publish the root site"
+		}
+		http.Error(w, message, http.StatusForbidden)
 		return false
 	}
 	return true
@@ -228,19 +234,16 @@ func (s *Server) uploadSite(w http.ResponseWriter, r *http.Request, st siteStore
 		http.Error(w, "incremental publishing requires domain or source_id", http.StatusBadRequest)
 		return
 	}
-	// Without an explicit ttl, sites expire after 7 days; the operator-owned
-	// root site does not expire. The choice waits for the final hostname.
 	var ttl time.Duration
-	ttlSet := false
-	if raw := r.URL.Query().Get("ttl"); raw != "" {
-		var err error
-		ttl, err = time.ParseDuration(raw)
-		if err != nil || ttl <= 0 {
-			http.Error(w, "ttl must be a positive duration", http.StatusBadRequest)
+	rawTTL := r.URL.Query().Get("ttl")
+	if rawTTL != "" {
+		ttl, err = time.ParseDuration(rawTTL)
+		if err != nil || ttl < 0 {
+			http.Error(w, "ttl must be a non-negative duration", http.StatusBadRequest)
 			return
 		}
-		ttlSet = true
 	}
+	noExpiry := rawTTL != "" && ttl == 0
 	var random [16]byte
 	if _, err := rand.Read(random[:]); err != nil {
 		s.siteError(w, err)
@@ -260,7 +263,7 @@ func (s *Server) uploadSite(w http.ResponseWriter, r *http.Request, st siteStore
 		http.Error(w, s.hostnameConflict(r.Context(), key, host).Error(), http.StatusConflict)
 		return
 	}
-	if s.isRootSiteHost(host) && !s.authorizeRootSite(w, r, key) {
+	if !s.authorizeSiteUpload(w, r, key, host, noExpiry) {
 		return
 	}
 	releaseUpload, rejectionStatus := s.siteUploads.acquire(key, s.cfg.PublishMaxConcurrentUploads, s.cfg.PublishMaxConcurrentUploadsPerKey)
@@ -416,18 +419,16 @@ func (s *Server) uploadSite(w http.ResponseWriter, r *http.Request, st siteStore
 		http.Error(w, s.hostnameConflict(r.Context(), key, site.Hostname).Error(), http.StatusConflict)
 		return
 	}
-	rootSite := s.isRootSiteHost(site.Hostname)
-	// A folder-selected update can resolve to the root site; recheck the
-	// role against the final hostname so a demoted key cannot keep it.
-	if rootSite && !s.authorizeRootSite(w, r, key) {
+	// A folder can resolve to the root site, and the key may have lost
+	// its admin role while the upload was in progress.
+	if !s.authorizeSiteUpload(w, r, key, site.Hostname, noExpiry) {
 		return
 	}
-	switch {
-	case ttlSet:
+	if rawTTL == "" && !s.isRootSiteHost(site.Hostname) {
+		ttl = 7 * 24 * time.Hour
+	}
+	if ttl > 0 {
 		expires := publishedAt.Add(ttl)
-		site.ExpiresAt = &expires
-	case !rootSite:
-		expires := publishedAt.Add(7 * 24 * time.Hour)
 		site.ExpiresAt = &expires
 	}
 	final := filepath.Join(s.publishDir(), id)

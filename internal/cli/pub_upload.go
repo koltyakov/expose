@@ -17,7 +17,7 @@ import (
 
 type pubUploadOptions struct {
 	Folder, Endpoint, Server, Key, Name, SourceID string
-	TTL                                           time.Duration
+	TTL                                           *time.Duration // nil uses the server default; zero disables expiry
 	Full, SkipUnchanged                           bool
 	WS                                            bool
 	IgnoreNewEmpty                                bool
@@ -66,7 +66,7 @@ func uploadPublishedSite(ctx context.Context, client *http.Client, opts pubUploa
 	if opts.WS {
 		query.Set("ws", "true")
 	}
-	if opts.TTL > 0 {
+	if opts.TTL != nil {
 		query.Set("ttl", opts.TTL.String())
 	}
 	if opts.ExpectedSiteID != "" {

@@ -119,6 +119,8 @@ expose static ./public
 expose pub ./dist --ttl=24h
 # Track open pages as active visitors:
 expose pub ./dist --ws
+# Service admins can publish without an expiry:
+expose pub ./dist --domain=docs --ttl=0
 
 # List your tunnels and published sites across machines
 expose list

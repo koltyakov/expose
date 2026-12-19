@@ -61,7 +61,7 @@ func runAPIKeyCreate(ctx context.Context, args []string) int {
 	fs.StringVar(&name, "name", "default", "key label")
 	fs.StringVar(&pepper, "api-key-pepper", envOr("EXPOSE_API_KEY_PEPPER", ""), "hash pepper override")
 	fs.IntVar(&tunnelLimit, "tunnel-limit", defaultTunnelLimit, "max active tunnels for this key (-1 = unlimited)")
-	fs.BoolVar(&admin, "admin", false, "service admin key: may publish the base-domain (root) site")
+	fs.BoolVar(&admin, "admin", false, "service admin key: may publish the root site and sites without expiry")
 	if err := parseAPIKeyFlags(fs, args); err != nil {
 		return flagParseExitCode(err, "")
 	}

@@ -67,7 +67,17 @@ Without `--domain`, the server generates a random hashed subdomain on the first 
 
 Republishing makes the remote site match the local folder's public files. Files absent from the local folder are removed. By default, only new or changed file contents are uploaded. The server validates and prepares the site in a separate directory, then switches to it. A rejected upload leaves the current site intact. The site's URL and identity stay the same, and its TTL restarts from the new publication time. If a folder has multiple publications, use `--domain` to choose which one to replace. An explicit new domain creates a separate publication.
 
-`--ttl` accepts positive Go durations such as `30m`, `24h`, or `168h`. The default is 7 days, enforced by the server when TTL is omitted. Expired sites stop serving immediately. The server's periodic cleanup removes their files and hostname reservations, including expirations that occurred while the server was offline.
+Set `--ttl` to a Go duration such as `30m`, `24h`, or `168h`. Without `--ttl`, subdomains expire after 7 days and the root site never expires.
+
+With a [service admin key](api-keys.md#service-admin-keys), use `--ttl=0` to publish a named or generated subdomain without an expiry:
+
+```bash
+expose pub ./dist --domain=docs --ttl=0
+```
+
+Include `--ttl=0` each time you republish to keep the site online indefinitely. Omitting it on a subdomain starts a new 7-day TTL. Other keys receive HTTP `403` if they request a zero TTL.
+
+Expired sites stop serving immediately. The server's periodic cleanup removes their files and hostname reservations, including expirations that occurred while the server was offline.
 
 Listing, stats access, and deletion are scoped to the authenticated API key. Revoking a key also stops its published sites from serving.
 
@@ -255,7 +265,7 @@ All endpoints require `Authorization: Bearer <API-key>`.
 
 | Method | Path | Operation |
 | --- | --- | --- |
-| `POST` | `/_expose/v1/sites?domain=docs&ttl=24h&ws=true` | Upload a gzip-compressed tar body. All query parameters are optional; `ws` defaults to false. `domain=@` selects the root site and requires a service admin key |
+| `POST` | `/_expose/v1/sites?domain=docs&ttl=24h&ws=true` | Upload a gzip-compressed tar body. All query parameters are optional; `ws` defaults to false. Both `domain=@` (root site) and `ttl=0` (no expiry) require a service admin key |
 | `GET` | `/_expose/v1/sites/files?domain=docs` | List owned file paths, SHA-256 checksums, and sizes, with a publication revision in `ETag`. Use `source_id` instead of `domain` to select by folder |
 | `POST` | `/_expose/v1/sites?domain=docs&incremental=true` | Upload a gzip-compressed delta archive with `If-Match` set to the file listing's `ETag` |
 | `GET` | `/_expose/v1/sites` | List sites owned by the key |

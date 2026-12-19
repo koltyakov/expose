@@ -21,6 +21,7 @@ Usage:
                                         --folders enables listings, --spa enables root index fallback
   expose pub <dir>                     Upload and host a static site on the server
                                         --domain=myapp assigns a name, --ttl=24h schedules deletion
+                                        --ttl=0 disables expiry (service admin keys only)
                                         incremental uploads by default, --full uploads all files without comparison
                                         --watch republishes local changes and shows live hosting stats
                                         --watch --staged publishes only Git-staged changes

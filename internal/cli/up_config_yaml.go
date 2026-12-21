@@ -36,7 +36,16 @@ func renderUpYAML(cfg upConfig) string {
 		b.WriteString("  - ")
 		fmt.Fprintf(&b, "name: %s\n", yamlQuoteString(t.Name))
 		fmt.Fprintf(&b, "    subdomain: %s\n", yamlQuoteString(t.Subdomain))
-		if t.Dir != "" {
+		switch {
+		case t.Redirect != "":
+			fmt.Fprintf(&b, "    redirect: %s\n", yamlQuoteString(t.Redirect))
+			if t.RedirectStatus != 0 {
+				fmt.Fprintf(&b, "    status: %d\n", t.RedirectStatus)
+			}
+			if t.PreservePath != nil {
+				fmt.Fprintf(&b, "    preserve_path: %t\n", *t.PreservePath)
+			}
+		case t.Dir != "":
 			fmt.Fprintf(&b, "    dir: %s\n", yamlQuoteString(t.Dir))
 			if t.SPA {
 				fmt.Fprintf(&b, "    spa: %t\n", t.SPA)
@@ -44,11 +53,13 @@ func renderUpYAML(cfg upConfig) string {
 			if t.Folders {
 				fmt.Fprintf(&b, "    folders: %t\n", t.Folders)
 			}
-		} else {
+		default:
 			fmt.Fprintf(&b, "    port: %d\n", t.Port)
 		}
 		fmt.Fprintf(&b, "    path_prefix: %s\n", yamlQuoteString(t.PathPrefix))
-		fmt.Fprintf(&b, "    strip_prefix: %t\n", t.StripPrefix)
+		if t.Redirect == "" {
+			fmt.Fprintf(&b, "    strip_prefix: %t\n", t.StripPrefix)
+		}
 	}
 	return b.String()
 }
@@ -267,6 +278,24 @@ func setUpTunnelField(t *upTunnelConfig, key, rawValue string) error {
 			return err
 		}
 		t.StripPrefix = v
+	case "redirect":
+		v, err := parseYAMLString(rawValue)
+		if err != nil {
+			return err
+		}
+		t.Redirect = v
+	case "status":
+		n, err := strconv.Atoi(strings.TrimSpace(rawValue))
+		if err != nil {
+			return errors.New("invalid integer for status")
+		}
+		t.RedirectStatus = n
+	case "preserve_path":
+		v, err := parseYAMLBool(rawValue)
+		if err != nil {
+			return err
+		}
+		t.PreservePath = &v
 	default:
 		return fmt.Errorf("unknown tunnel field %q", key)
 	}

@@ -35,6 +35,12 @@ type upTunnelConfig struct {
 	Folders     bool
 	PathPrefix  string
 	StripPrefix bool
+
+	// Redirect routes answer locally with a 3xx instead of forwarding.
+	Redirect       string
+	RedirectStatus int
+	// PreservePath is nil when unset (default true); only valid with Redirect.
+	PreservePath *bool
 }
 
 func loadUpConfigFile(path string) (upConfig, error) {
@@ -112,8 +118,14 @@ func (c *upConfig) normalizeAndValidate() error {
 		t.Name = strings.TrimSpace(t.Name)
 		t.Subdomain = normalizeUpSubdomain(t.Subdomain)
 		t.Dir = strings.TrimSpace(t.Dir)
+		t.Redirect = strings.TrimSpace(t.Redirect)
 		if mode == access.ModeUpstreamBasic && t.Dir != "" {
 			return fmt.Errorf("tunnels[%d]: upstream-basic requires an upstream application with Basic Auth, not a static directory", i)
+		}
+		// Delegated login accepts any 2xx/3xx probe response, so a local
+		// redirect would create a session for arbitrary credentials.
+		if mode == access.ModeUpstreamBasic && t.Redirect != "" {
+			return fmt.Errorf("tunnels[%d]: upstream-basic requires an upstream application with Basic Auth, not a redirect", i)
 		}
 		if t.Name == "" {
 			t.Name = t.Subdomain
@@ -132,17 +144,31 @@ func (c *upConfig) normalizeAndValidate() error {
 		if err := config.ValidateTunnelSubdomain(t.Subdomain); err != nil {
 			return fmt.Errorf("tunnels[%d].subdomain: %w", i, err)
 		}
-		switch {
-		case t.Port != 0 && t.Dir != "":
-			return fmt.Errorf("tunnels[%d] must set either port or dir, not both", i)
-		case t.Port <= 0 && t.Dir == "":
-			return fmt.Errorf("tunnels[%d] must set either port or dir", i)
-		case t.Dir == "":
-			if t.Port > 65535 {
-				return fmt.Errorf("tunnels[%d].port must be between 1 and 65535", i)
+		targets := 0
+		for _, set := range []bool{t.Port != 0, t.Dir != "", t.Redirect != ""} {
+			if set {
+				targets++
 			}
-		case t.Port > 65535:
+		}
+		switch {
+		case targets > 1:
+			return fmt.Errorf("tunnels[%d] must set only one of port, dir, or redirect", i)
+		case targets == 0:
+			return fmt.Errorf("tunnels[%d] must set one of port, dir, or redirect", i)
+		case t.Port < 0 || t.Port > 65535:
 			return fmt.Errorf("tunnels[%d].port must be between 1 and 65535", i)
+		}
+		if t.Redirect != "" {
+			if err := normalizeUpRedirect(t); err != nil {
+				return fmt.Errorf("tunnels[%d].%w", i, err)
+			}
+		} else {
+			if t.RedirectStatus != 0 {
+				return fmt.Errorf("tunnels[%d].status requires redirect", i)
+			}
+			if t.PreservePath != nil {
+				return fmt.Errorf("tunnels[%d].preserve_path requires redirect", i)
+			}
 		}
 		if t.Dir == "" {
 			if t.SPA {
@@ -165,7 +191,7 @@ func (c *upConfig) normalizeAndValidate() error {
 		seenRoutes[key] = struct{}{}
 	}
 
-	return nil
+	return validateUpRedirectLoops(c.Tunnels)
 }
 
 func normalizeUpSubdomain(raw string) string {
@@ -203,4 +229,8 @@ func normalizeUpPathPrefix(raw string) (string, error) {
 
 func (t upTunnelConfig) IsStatic() bool {
 	return strings.TrimSpace(t.Dir) != ""
+}
+
+func (t upTunnelConfig) IsRedirect() bool {
+	return strings.TrimSpace(t.Redirect) != ""
 }

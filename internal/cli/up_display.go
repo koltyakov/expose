@@ -858,7 +858,9 @@ func (d *upDashboard) forwardingLinesLocked() []string {
 			}
 			external := upRouteExternalURL(g.PublicURL, r)
 			local := upRouteLocalTarget(r)
-			lines = append(lines, d.forwardingValueLinesLocked(external, local, d.localRouteHealthyLocked(r))...)
+			// Redirects are answered by the local router and need no upstream.
+			healthy := r.IsRedirect() || d.localRouteHealthyLocked(r)
+			lines = append(lines, d.forwardingValueLinesLocked(external, local, healthy)...)
 		}
 	}
 	return lines
@@ -877,6 +879,9 @@ func upRouteExternalURL(base string, r upLocalRoute) string {
 }
 
 func upRouteLocalTarget(r upLocalRoute) string {
+	if r.IsRedirect() {
+		return upRedirectTargetLabel(r.RedirectStatus, r.Redirect)
+	}
 	if strings.TrimSpace(r.StaticDir) != "" {
 		return "static:" + filepath.Clean(r.StaticDir)
 	}

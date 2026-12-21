@@ -84,6 +84,28 @@ tunnels:
 
 This publishes `https://myapp.<base-domain>/docs/*` from files in `./docs`.
 
+Redirects can be mixed in too. A redirect route answers with a 3xx itself and needs no local service:
+
+```yaml
+version: 1
+tunnels:
+  - name: app
+    subdomain: myapp
+    port: 3000
+
+  - name: old-docs
+    subdomain: myapp
+    path_prefix: /old-docs
+    redirect: /docs
+    status: 301
+
+  - name: legacy-host
+    subdomain: legacy
+    redirect: https://myapp.example.com
+```
+
+This sends `https://myapp.<base-domain>/old-docs/intro?x=1` to `/docs/intro?x=1` and every `https://legacy.<base-domain>/...` URL to the same path on `https://myapp.example.com`. See [Redirects](#redirects) for details.
+
 ## Config Reference
 
 Top-level fields:
@@ -126,7 +148,7 @@ In delegated mode, every service mounted on the same subdomain receives that vis
 
 ### `tunnels[]`
 
-Each entry defines one public host/path route to either a local HTTP port or a static directory.
+Each entry defines one public host/path route to a local HTTP port, a static directory, or a redirect.
 
 - `name` (optional) - label used in summaries/logs
 - `subdomain` (required) - hostname label under your base domain (example: `myapp`)
@@ -134,16 +156,41 @@ Each entry defines one public host/path route to either a local HTTP port or a s
 - `dir` (required for static routes) - local directory to serve; relative paths are resolved from the `expose.yml` directory
 - `spa` (optional, static only, default `false`) - fall back to `index.html` for missing routes
 - `folders` (optional, static only, default `false`) - allow directory listings when no default file exists
+- `redirect` (required for redirect routes) - absolute `http://` or `https://` URL, or a same-host path starting with `/`
+- `status` (optional, redirect only, default `302`) - `301`, `302`, `303`, `307`, or `308`
+- `preserve_path` (optional, redirect only, default `true`) - append the request path below `path_prefix` and the query string to the target
 - `path_prefix` (optional, default `/`) - public path mount
-- `strip_prefix` (optional, default `false`) - remove `path_prefix` before forwarding
+- `strip_prefix` (optional, default `false`, not valid for redirects) - remove `path_prefix` before forwarding
 
 Validation / behavior:
 - `subdomain` is normalized (lowercased, scheme/path removed); prefer a hostname label like `myapp`
-- each tunnel must set exactly one of `port` or `dir`
+- each tunnel must set exactly one of `port`, `dir`, or `redirect`
 - `path_prefix` is normalized (`/api/` becomes `/api`)
 - `path_prefix` cannot include query strings or fragments
 - duplicate `(subdomain, path_prefix)` routes are rejected
 - static routes use the same conservative public-file policy as `expose static` when protection is off
+
+### Redirects
+
+A redirect route matches like any other route (longest `path_prefix` wins) and responds with `Location` instead of forwarding the request. Protection, WAF, and rate limits apply before the redirect, the same as for other routes.
+
+With `preserve_path: true` (the default), the part of the request path below `path_prefix` is appended to the target, and the query string is added to any query already in the target:
+
+| Route | Request | `Location` |
+| --- | --- | --- |
+| `path_prefix: /`, `redirect: https://new.example.com` | `/a/b?x=1` | `https://new.example.com/a/b?x=1` |
+| `path_prefix: /old`, `redirect: /new` | `/old` | `/new` |
+| `path_prefix: /old`, `redirect: /new` | `/old/page` | `/new/page` |
+| `path_prefix: /find`, `redirect: /search?src=old` | `/find?q=go` | `/search?src=old&q=go` |
+
+Set `preserve_path: false` to send every matching request to exactly the `redirect` URL.
+
+Notes:
+- `302` is the default because browsers cache `301` and `308` indefinitely. Switch to a permanent status once the target is final.
+- `301`, `302`, and `303` let browsers turn a `POST` into a `GET`. Use `307` or `308` to keep the method and body.
+- Protocol-relative targets (`//host`), backslashes, relative paths without a leading `/`, and URLs with user credentials are rejected. Leading slashes in the forwarded path are collapsed, so a request path cannot turn a same-host target into a redirect to another host.
+- Same-host redirect chains are checked at load time: a target that routes back to the same redirect, directly or through other redirects, is rejected. Absolute URLs that point back at the same public hostname are not checked.
+- Redirect routes are not supported with `protect.mode: upstream-basic`. Delegated login accepts any `2xx`/`3xx` probe response, so a redirect would accept any credentials.
 
 ## Routing Behavior
 
@@ -218,6 +265,15 @@ tunnels:
     dir: ./docs
     path_prefix: /docs
     strip_prefix: true
+```
+
+### Move a subdomain
+
+```yaml
+version: 1
+tunnels:
+  - subdomain: old
+    redirect: https://new.example.com
 ```
 
 ### Multiple apps on different subdomains

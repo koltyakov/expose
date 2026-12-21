@@ -418,6 +418,9 @@ func countDistinctSubdomains(routes []upTunnelConfig) int {
 }
 
 func upTunnelTargetLabel(t upTunnelConfig) string {
+	if t.IsRedirect() {
+		return upRedirectTargetLabel(t.RedirectStatus, t.Redirect)
+	}
 	if t.IsStatic() {
 		return "static:" + strings.TrimSpace(t.Dir)
 	}

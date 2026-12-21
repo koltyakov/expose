@@ -14,7 +14,7 @@
 - **Built-in WAF** blocks SQL injection, XSS, path traversal, and other attacks before they reach your app, including bounded JSON/form/text body inspection
 - **Static site publishing** via `expose static` for quick docs, SPAs, and local folders
 - **Server-hosted static sites** via `expose pub`, with persistent URLs, optional expiry, guarded archive uploads, and live stats via `expose pub connect`
-- **Multi-route configs** via `expose.yml` - expose multiple services under one subdomain with path-based routing
+- **Multi-route configs** via `expose.yml` - expose multiple services under one subdomain with path-based routing and redirects
 - **Server-local services** via `EXPOSE_BYPASSES` - reserve subdomains for local HTTP ports, with WAF enabled by default. See [server configuration](docs/server-configuration.md#server-local-services).
 - **Real-time client dashboard** with request log, latency percentiles, WAF counters, and connection stats
 - **Auto-update** - server and client can self-update in the background with automatic restart and client reconnection

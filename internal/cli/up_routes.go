@@ -15,6 +15,12 @@ func prepareUpLocalRoute(ctx context.Context, configDir string, tunnel upTunnelC
 		PathPrefix:  tunnel.PathPrefix,
 		StripPrefix: tunnel.StripPrefix,
 	}
+	if tunnel.IsRedirect() {
+		route.Redirect = tunnel.Redirect
+		route.RedirectStatus = tunnel.RedirectStatus
+		route.RedirectDropPath = tunnel.PreservePath != nil && !*tunnel.PreservePath
+		return route, nil, nil
+	}
 	if !tunnel.IsStatic() {
 		route.LocalPort = tunnel.Port
 		return route, nil, nil

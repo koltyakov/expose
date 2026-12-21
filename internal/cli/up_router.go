@@ -34,7 +34,16 @@ type upLocalRoute struct {
 	StripPrefix bool
 	LocalPort   int
 	StaticDir   string
-	proxy       *httputil.ReverseProxy
+	// Redirect routes answer locally instead of proxying to LocalPort.
+	Redirect         string
+	RedirectStatus   int
+	RedirectDropPath bool
+	proxy            *httputil.ReverseProxy
+	redirect         *url.URL
+}
+
+func (r upLocalRoute) IsRedirect() bool {
+	return strings.TrimSpace(r.Redirect) != ""
 }
 
 type upLocalRouter struct {
@@ -52,6 +61,21 @@ func startUpLocalRouter(ctx context.Context, routes []upLocalRoute, log *slog.Lo
 	transport := newUpRouterTransport(len(routes))
 	compiled := make([]upLocalRoute, 0, len(routes))
 	for _, r := range routes {
+		if r.IsRedirect() {
+			target, err := parseUpRedirectTarget(r.Redirect)
+			if err != nil {
+				return nil, 0, fmt.Errorf("redirect for %s: %w", r.Name, err)
+			}
+			if r.RedirectStatus == 0 {
+				r.RedirectStatus = upRedirectDefaultStatus
+			}
+			if !isUpRedirectStatus(r.RedirectStatus) {
+				return nil, 0, fmt.Errorf("redirect for %s: invalid status %d", r.Name, r.RedirectStatus)
+			}
+			r.redirect = target
+			compiled = append(compiled, r)
+			continue
+		}
 		target, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", r.LocalPort))
 		if err != nil {
 			return nil, 0, fmt.Errorf("build target for %s: %w", r.Name, err)
@@ -146,6 +170,10 @@ func (r *upLocalRouter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	for _, route := range r.routes {
 		if upPathPrefixMatches(route.PathPrefix, path) {
+			if route.redirect != nil {
+				serveUpRedirect(w, req, route)
+				return
+			}
 			route.proxy.ServeHTTP(w, req)
 			return
 		}

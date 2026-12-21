@@ -179,6 +179,9 @@ func (s *Server) handlePublic(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.resolvePublicRoute(r.Context(), host)
 	if err != nil {
 		status, msg := publicRouteLookupErrorStatus(err)
+		if status == http.StatusNotFound {
+			s.abortMisdirectedUnknownHost(r, host)
+		}
 		http.Error(w, msg, status)
 		return
 	}
@@ -186,6 +189,9 @@ func (s *Server) handlePublic(w http.ResponseWriter, r *http.Request) {
 	route := snap.route
 	sess, status, msg, ok := s.resolvePublicSession(snap)
 	if !ok {
+		if status == http.StatusNotFound {
+			s.abortMisdirectedUnknownHost(r, host)
+		}
 		http.Error(w, msg, status)
 		return
 	}

@@ -90,16 +90,20 @@ func (s *Server) resolvePublicRouteStable(ctx context.Context, host string) (liv
 }
 
 func (s *Server) allowPublicRouteLookup(host string, r *http.Request) bool {
+	return s.publicRouteInMemory(host) || s.lookupLimiter == nil || s.lookupLimiter.allow(rateLimitClientKey(s.clientIP(r)))
+}
+
+// publicRouteInMemory reports whether host resolves without a store lookup,
+// including a cached miss.
+func (s *Server) publicRouteInMemory(host string) bool {
 	if _, ok := s.siteHosts.Load(host); ok {
 		return true
 	}
 	if _, ok := s.liveRoutes.lookupHost(host); ok {
 		return true
 	}
-	if _, _, cached := s.routes.lookup(host); cached {
-		return true
-	}
-	return s.lookupLimiter == nil || s.lookupLimiter.allow(rateLimitClientKey(s.clientIP(r)))
+	_, _, cached := s.routes.lookup(host)
+	return cached
 }
 
 func (s *Server) resolvePublicSession(snap liveRouteSnapshot) (*session, int, string, bool) {

@@ -170,6 +170,7 @@ func TestHTTPSErrorLogWriterQuietsScannerNoise(t *testing.T) {
 		"http: TLS handshake error from 192.0.2.1:1: tls: peer doesn't support any of the certificate's signature algorithms",
 		"http: TLS handshake error from 192.0.2.1:1: remote error: tls: unexpected message",
 		"http: TLS handshake error from 192.0.2.1:1: unexpected EOF",
+		"http: TLS handshake error from 192.0.2.1:1: tls: no certificates configured",
 		"http2: server: error reading preface from client 192.0.2.1:1: read tcp 192.0.2.2:443->192.0.2.1:1: read: connection reset by peer",
 	} {
 		_, _ = writer.Write([]byte(line))

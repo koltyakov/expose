@@ -1,13 +1,17 @@
 package server
 
 import (
+	"context"
 	"crypto/sha1"
 	"crypto/tls"
 	"crypto/x509"
+	"database/sql"
 	"encoding/base32"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -96,6 +100,11 @@ func (s *Server) selectCertificate(manager *autocert.Manager, staticCert *static
 	return func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		host := normalizeHost(hello.ServerName)
 		if staticCert != nil && staticCert.supportsHost(host) {
+			if s.rejectUnknownSNI(hello, host) {
+				// With no certificate and no error, crypto/tls answers with an
+				// unrecognized_name alert. An error would send internal_error.
+				return nil, nil
+			}
 			return &staticCert.cert, nil
 		}
 		if mode == tlsModeWildcard {
@@ -114,6 +123,89 @@ func (s *Server) selectCertificate(manager *autocert.Manager, staticCert *static
 		}
 		return manager.GetCertificate(hello)
 	}
+}
+
+// rejectUnknownSNI reports whether a handshake covered by the static
+// certificate names a subdomain that handlePublic would answer with "unknown
+// host". Refusing it here makes the browser show its own connection error.
+//
+// It fails open: the HTTP layer still covers lookup errors, rate-limited
+// clients and resumed TLS sessions. Requests coalesced onto another host's
+// connection skip this check and are handled by abortMisdirectedUnknownHost.
+func (s *Server) rejectUnknownSNI(hello *tls.ClientHelloInfo, host string) bool {
+	if !s.isDynamicSubdomain(host) {
+		return false
+	}
+	client := ""
+	if hello.Conn != nil {
+		client = clientIPFromRemoteAddr(hello.Conn.RemoteAddr().String())
+	}
+	if s.isTrustedProxyPeer(client) {
+		return false
+	}
+	if !s.publicRouteInMemory(host) && s.lookupLimiter != nil && !s.lookupLimiter.allow(rateLimitClientKey(client)) {
+		return false
+	}
+	ctx := hello.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, published := s.siteHosts.Load(host); published {
+		if _, err := s.lookupPublishedSiteShared(ctx, host); !errors.Is(err, sql.ErrNoRows) {
+			return false
+		}
+	}
+	snap, err := s.resolvePublicRoute(ctx, host)
+	if err != nil {
+		return errors.Is(err, sql.ErrNoRows)
+	}
+	// Offline named tunnels keep their 503 response. Disconnected temporary
+	// tunnels are indistinguishable from hosts that never existed.
+	_, status, _, ok := s.resolvePublicSession(snap)
+	return !ok && status == http.StatusNotFound
+}
+
+// abortMisdirectedUnknownHost cancels a request for an unknown subdomain that
+// arrived on a connection opened for another hostname. Browsers reuse such
+// connections when the IP address and wildcard certificate match, which skips
+// rejectUnknownSNI. The panic resets only this HTTP/2 or HTTP/3 stream, so the
+// browser shows its own error while other requests on the connection continue.
+// A 421 response would be the standard signal, but WebKit displays its body
+// instead of retrying on a new connection.
+//
+// It returns without effect when the caller should send the HTTP response:
+// HTTP/1.x has no stream to reset, and a trusted proxy may use one fixed SNI.
+func (s *Server) abortMisdirectedUnknownHost(r *http.Request, host string) {
+	if r.ProtoMajor < 2 || r.TLS == nil || !s.isDynamicSubdomain(host) {
+		return
+	}
+	sni := normalizeHost(r.TLS.ServerName)
+	if sni == "" || sni == host || s.isTrustedProxyPeer(clientIPFromRemoteAddr(r.RemoteAddr)) {
+		return
+	}
+	panic(http.ErrAbortHandler)
+}
+
+// isTrustedProxyPeer reports whether ip, the direct peer, is a trusted proxy.
+// Such a proxy may use one fixed SNI for every host it forwards.
+func (s *Server) isTrustedProxyPeer(ip string) bool {
+	addr, err := netip.ParseAddr(ip)
+	return err == nil && ipInTrustedProxies(addr, s.trustedProxies)
+}
+
+// isDynamicSubdomain reports whether host is under the base domain and exists
+// only while a tunnel or published site claims it, unlike hosts fixed by
+// server configuration.
+func (s *Server) isDynamicSubdomain(host string) bool {
+	base := normalizeHost(s.cfg.BaseDomain)
+	if base == "" || !strings.HasSuffix(host, "."+base) {
+		return false
+	}
+	if s.cfg.TURN.Enabled && host == normalizeHost(s.cfg.TURN.Host) {
+		return false
+	}
+	_, bypassed := s.bypasses[host]
+	return !bypassed
 }
 
 func (c *staticCertificate) supportsHost(host string) bool {
@@ -299,6 +391,8 @@ func isLikelyScannerTLSReason(reason string) bool {
 		strings.Contains(reason, "no cipher suite supported by both client and server") ||
 		strings.Contains(reason, "unsupported sslv2 handshake received") ||
 		strings.Contains(reason, "host not allowed") ||
+		// crypto/tls reports this when rejectUnknownSNI refuses a subdomain.
+		strings.Contains(reason, "no certificates configured") ||
 		strings.Contains(reason, "connection reset by peer") ||
 		strings.Contains(reason, "i/o timeout") ||
 		strings.Contains(reason, "first record does not look like a tls handshake") ||

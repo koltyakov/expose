@@ -35,6 +35,14 @@ flowchart TD
     SANs -- No --> Fix4["Re-issue cert with<br/>wildcard SAN"]
 ```
 
+### Secure connection error on one subdomain
+
+**Symptom**: Safari says it can't establish a secure connection, Chrome shows `ERR_SSL_UNRECOGNIZED_NAME_ALERT`, or curl reports `unrecognized name`, while the base domain works.
+
+The browser may instead report a lost connection or an HTTP/2 or HTTP/3 protocol error if it already had another subdomain open.
+
+With a wildcard certificate, this means nothing is available at that subdomain. Check the spelling, then run `expose list` to confirm the tunnel is connected or the site is still published.
+
 ## 401 Unauthorized
 
 **Symptom**: Client gets `401` during tunnel registration.

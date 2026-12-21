@@ -94,7 +94,14 @@ If `EXPOSE_ACCESS_COOKIE_SECRET` is not configured, a cryptographically random s
 
 ### SNI Validation
 
-The server validates the SNI hostname in TLS ClientHello against registered tunnel domains, rejecting connections for unknown hosts before certificate provisioning.
+The server checks the SNI hostname in the TLS ClientHello and refuses handshakes for unknown subdomains, so browsers show their own connection error:
+
+- With a static wildcard certificate, unknown subdomains and disconnected temporary tunnels get a TLS `unrecognized_name` alert.
+- With per-host ACME, unknown hosts are rejected before certificate provisioning.
+
+With a wildcard certificate, offline named tunnels still complete the handshake and return `503`. Browsers can reuse an HTTP/2 or HTTP/3 connection opened for another subdomain, which skips this check. The server then resets only the stream that asked for the unknown host, without a response. Other requests on the connection continue.
+
+Unknown hosts still get an HTTP `404` when the client resumes an earlier TLS session for the same name, uses HTTP/1.1 on a connection opened for another name, or connects from an address in `EXPOSE_TRUSTED_PROXY_CIDRS`. If the lookup is rate limited or fails, the handshake completes and the HTTP response reports that error.
 
 ## Web Application Firewall (WAF)
 

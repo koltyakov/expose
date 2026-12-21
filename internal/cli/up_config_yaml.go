@@ -248,6 +248,7 @@ func setUpTunnelField(t *upTunnelConfig, key, rawValue string) error {
 			return errors.New("invalid integer for port")
 		}
 		t.Port = n
+		t.portSet = true
 	case "dir", "static_dir":
 		v, err := parseYAMLString(rawValue)
 		if err != nil {
@@ -290,6 +291,7 @@ func setUpTunnelField(t *upTunnelConfig, key, rawValue string) error {
 			return errors.New("invalid integer for status")
 		}
 		t.RedirectStatus = n
+		t.statusSet = true
 	case "preserve_path":
 		v, err := parseYAMLBool(rawValue)
 		if err != nil {

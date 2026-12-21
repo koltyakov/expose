@@ -41,6 +41,11 @@ type upTunnelConfig struct {
 	RedirectStatus int
 	// PreservePath is nil when unset (default true); only valid with Redirect.
 	PreservePath *bool
+
+	// portSet and statusSet record fields written explicitly in YAML, so
+	// "port: 0" and "status: 0" are rejected instead of read as omitted.
+	portSet   bool
+	statusSet bool
 }
 
 func loadUpConfigFile(path string) (upConfig, error) {
@@ -145,7 +150,7 @@ func (c *upConfig) normalizeAndValidate() error {
 			return fmt.Errorf("tunnels[%d].subdomain: %w", i, err)
 		}
 		targets := 0
-		for _, set := range []bool{t.Port != 0, t.Dir != "", t.Redirect != ""} {
+		for _, set := range []bool{t.Port != 0 || t.portSet, t.Dir != "", t.Redirect != ""} {
 			if set {
 				targets++
 			}
@@ -155,7 +160,7 @@ func (c *upConfig) normalizeAndValidate() error {
 			return fmt.Errorf("tunnels[%d] must set only one of port, dir, or redirect", i)
 		case targets == 0:
 			return fmt.Errorf("tunnels[%d] must set one of port, dir, or redirect", i)
-		case t.Port < 0 || t.Port > 65535:
+		case t.Port < 0 || t.Port > 65535 || (t.portSet && t.Port == 0):
 			return fmt.Errorf("tunnels[%d].port must be between 1 and 65535", i)
 		}
 		if t.Redirect != "" {
@@ -163,7 +168,7 @@ func (c *upConfig) normalizeAndValidate() error {
 				return fmt.Errorf("tunnels[%d].%w", i, err)
 			}
 		} else {
-			if t.RedirectStatus != 0 {
+			if t.RedirectStatus != 0 || t.statusSet {
 				return fmt.Errorf("tunnels[%d].status requires redirect", i)
 			}
 			if t.PreservePath != nil {

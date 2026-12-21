@@ -233,3 +233,158 @@ func TestUpRedirectLabelsAndRoutePreparation(t *testing.T) {
 		t.Fatalf("upRouteLocalTarget = %q", got)
 	}
 }
+
+func TestUpRedirectTargetRejectsEncodedLeadingSlash(t *testing.T) {
+	for _, raw := range []string{"/%2Fevil.example/a b", "/%2Fevil.example", "/%2f%2fevil.example"} {
+		if _, err := parseUpRedirectTarget(raw); err == nil || !strings.Contains(err.Error(), "encoded slash") {
+			t.Fatalf("parseUpRedirectTarget(%q) error = %v, want encoded slash rejection", raw, err)
+		}
+	}
+	// An encoded slash later in the path stays escaped and is allowed.
+	if _, err := parseUpRedirectTarget("/docs/%2Fraw"); err != nil {
+		t.Fatalf("parseUpRedirectTarget(/docs/%%2Fraw): %v", err)
+	}
+}
+
+func TestUpRedirectLocationStaysOnHost(t *testing.T) {
+	// Bypasses config validation: RawPath is invalid (literal space), so
+	// net/url would re-escape the decoded //evil.example path.
+	target := &url.URL{Path: "//evil.example/a b", RawPath: "/%2Fevil.example/a b"}
+	cases := []struct {
+		name     string
+		request  string
+		preserve bool
+		want     string
+	}{
+		{name: "exact prefix", request: "/old", preserve: true, want: "/evil.example/a%20b"},
+		{name: "preserve_path false", request: "/old/deep", preserve: false, want: "/evil.example/a%20b"},
+		{name: "with suffix", request: "/old/x", preserve: true, want: "/evil.example/a%20b/x"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src, err := url.ParseRequestURI(tc.request)
+			if err != nil {
+				t.Fatalf("parse request: %v", err)
+			}
+			got := upRedirectLocation(target, "/old", src, tc.preserve)
+			if got != tc.want {
+				t.Fatalf("location = %q, want %q", got, tc.want)
+			}
+			if loc, err := url.Parse(got); err != nil || loc.Host != "" || strings.HasPrefix(got, "//") {
+				t.Fatalf("location %q leaves the host (err=%v)", got, err)
+			}
+		})
+	}
+}
+
+func TestUpRedirectTargetAuthorityValidation(t *testing.T) {
+	for _, raw := range []string{"https://:443/path", "https://example.com:99999", "https://example.com:0", "http://[::1]:70000/"} {
+		if _, err := parseUpRedirectTarget(raw); err == nil {
+			t.Fatalf("parseUpRedirectTarget(%q) accepted an invalid authority", raw)
+		}
+	}
+	for _, raw := range []string{"https://example.com:8443/x", "http://[::1]:8080/", "https://example.com:/x"} {
+		if _, err := parseUpRedirectTarget(raw); err != nil {
+			t.Fatalf("parseUpRedirectTarget(%q): %v", raw, err)
+		}
+	}
+}
+
+func TestParseUpYAMLRejectsExplicitZeroStatusAndPort(t *testing.T) {
+	cases := []struct {
+		name, fields, want string
+	}{
+		{name: "redirect status zero", fields: "    redirect: /x\n    path_prefix: /old\n    status: 0\n", want: "0 is not a redirect status"},
+		{name: "status zero without redirect", fields: "    port: 3000\n    status: 0\n", want: "status requires redirect"},
+		{name: "port zero with redirect", fields: "    port: 0\n    redirect: /x\n    path_prefix: /old\n", want: "only one of"},
+		{name: "port zero alone", fields: "    port: 0\n", want: "port must be between 1 and 65535"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := parseUpYAML("version: 1\ntunnels:\n  - subdomain: myapp\n" + tc.fields)
+			if err != nil {
+				t.Fatalf("parseUpYAML: %v", err)
+			}
+			if err := cfg.normalizeAndValidate(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+
+	// Omitted status still defaults to 302.
+	cfg, err := parseUpYAML("version: 1\ntunnels:\n  - subdomain: myapp\n    redirect: https://example.com\n")
+	if err != nil {
+		t.Fatalf("parseUpYAML: %v", err)
+	}
+	if err := cfg.normalizeAndValidate(); err != nil || cfg.Tunnels[0].RedirectStatus != upRedirectDefaultStatus {
+		t.Fatalf("omitted status: err=%v status=%d", err, cfg.Tunnels[0].RedirectStatus)
+	}
+}
+
+func TestUpRedirectLoopDetectionFollowsExactPrefixRequest(t *testing.T) {
+	falseValue := false
+	cases := []struct {
+		name    string
+		routes  []upTunnelConfig
+		wantErr bool
+	}{
+		{
+			// /a -> /b/x -> (via /b, suffix /x) /a/x, served by the port route.
+			name: "carried suffix reaches port route",
+			routes: []upTunnelConfig{
+				{Name: "a", Subdomain: "s", PathPrefix: "/a", Redirect: "/b/x"},
+				{Name: "b", Subdomain: "s", PathPrefix: "/b", Redirect: "/a"},
+				{Name: "ax", Subdomain: "s", PathPrefix: "/a/x", Port: 3000},
+			},
+		},
+		{
+			name: "carried suffix loops back to the start",
+			routes: []upTunnelConfig{
+				{Name: "a", Subdomain: "s", PathPrefix: "/a", Redirect: "/b/x"},
+				{Name: "bx", Subdomain: "s", PathPrefix: "/b/x", Redirect: "/a"},
+			},
+			wantErr: true,
+		},
+		{
+			// Reported as missed by the old check: /a/x loops. Caught when
+			// probing /b/x: /b/x -> /a/x -> (via /a) /b/x.
+			name: "suffix loop reached from another route's prefix",
+			routes: []upTunnelConfig{
+				{Name: "a", Subdomain: "s", PathPrefix: "/a", Redirect: "/b"},
+				{Name: "bx", Subdomain: "s", PathPrefix: "/b/x", Redirect: "/a/x"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "dropped paths loop",
+			routes: []upTunnelConfig{
+				{Name: "a", Subdomain: "s", PathPrefix: "/a", Redirect: "/b", PreservePath: &falseValue},
+				{Name: "b", Subdomain: "s", PathPrefix: "/b", Redirect: "/a", PreservePath: &falseValue},
+			},
+			wantErr: true,
+		},
+		{
+			// /a -> /a/x -> /a/x/x ... never settles.
+			name: "growing path hits hop limit",
+			routes: []upTunnelConfig{
+				{Name: "a", Subdomain: "s", PathPrefix: "/a", Redirect: "/a/x"},
+			},
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := upConfig{Version: 1, Tunnels: tc.routes}
+			err := cfg.normalizeAndValidate()
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "redirect loop") {
+					t.Fatalf("expected redirect loop error, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("normalizeAndValidate: %v", err)
+			}
+		})
+	}
+}

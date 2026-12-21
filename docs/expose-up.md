@@ -160,11 +160,12 @@ Each entry defines one public host/path route to a local HTTP port, a static dir
 - `status` (optional, redirect only, default `302`) - `301`, `302`, `303`, `307`, or `308`
 - `preserve_path` (optional, redirect only, default `true`) - append the request path below `path_prefix` and the query string to the target
 - `path_prefix` (optional, default `/`) - public path mount
-- `strip_prefix` (optional, default `false`, not valid for redirects) - remove `path_prefix` before forwarding
+- `strip_prefix` (optional, default `false`) - remove `path_prefix` before forwarding; `strip_prefix: true` is rejected on redirect routes, which already drop `path_prefix` when appending the request path
 
 Validation / behavior:
 - `subdomain` is normalized (lowercased, scheme/path removed); prefer a hostname label like `myapp`
 - each tunnel must set exactly one of `port`, `dir`, or `redirect`
+- an explicit `port: 0` or `status: 0` is rejected rather than treated as omitted
 - `path_prefix` is normalized (`/api/` becomes `/api`)
 - `path_prefix` cannot include query strings or fragments
 - duplicate `(subdomain, path_prefix)` routes are rejected
@@ -186,11 +187,26 @@ With `preserve_path: true` (the default), the part of the request path below `pa
 Set `preserve_path: false` to send every matching request to exactly the `redirect` URL.
 
 Notes:
-- `302` is the default because browsers cache `301` and `308` indefinitely. Switch to a permanent status once the target is final.
+- `302` is the default because it is not cached unless the response says so. `301` and `308` are cacheable by default, and expose sends no `Cache-Control` header on redirects, so browsers may keep following a cached permanent redirect after you change or remove it. Switch to a permanent status once the target is final.
 - `301`, `302`, and `303` let browsers turn a `POST` into a `GET`. Use `307` or `308` to keep the method and body.
-- Protocol-relative targets (`//host`), backslashes, relative paths without a leading `/`, and URLs with user credentials are rejected. Leading slashes in the forwarded path are collapsed, so a request path cannot turn a same-host target into a redirect to another host.
-- Same-host redirect chains are checked at load time: a target that routes back to the same redirect, directly or through other redirects, is rejected. Absolute URLs that point back at the same public hostname are not checked.
+- Rejected targets:
+  - protocol-relative targets (`//host`) and same-host paths starting with an encoded slash (`/%2Fhost`)
+  - backslashes
+  - relative paths without a leading `/`
+  - absolute URLs with an empty hostname, a port outside `1`-`65535`, or user credentials
+- Every same-host `Location` is serialized with exactly one leading slash, whether the request hits the exact prefix, carries a path below it, or uses `preserve_path: false`. A request path therefore cannot turn a same-host target into a redirect to another host.
 - Redirect routes are not supported with `protect.mode: upstream-basic`. Delegated login accepts any `2xx`/`3xx` probe response, so a redirect would accept any credentials.
+
+#### Loop detection
+
+Loop detection at load time is best-effort. For each redirect route, expose follows a request for that route's exact `path_prefix` through same-host redirects, carrying the path below each prefix the same way serving does. It rejects the config if the chain returns to a route with the same path, or does not settle within 20 redirects, the usual browser limit.
+
+These loops can be missed:
+- loops that only happen for some paths below a prefix. Only one request per redirect route is followed, the one for its exact `path_prefix`. A loop that needs a particular deeper path, and is never reached from any redirect's exact prefix, passes the check.
+- targets that rely on browser path normalization, such as `/other/../old`. Dot segments are not resolved during the check, so the target is matched as written.
+- absolute URLs that point back at the same public hostname, because the server's base domain is not known when the file is loaded.
+
+Check redirects like these by hand, for example with `curl -sI`.
 
 ## Routing Behavior
 

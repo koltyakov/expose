@@ -110,7 +110,7 @@ func runSoak(ctx context.Context, args []string) int {
 	prefix := fmt.Sprintf("soak-%s", time.Now().UTC().Format("060102150405"))
 
 	fs.StringVar(&serverURL, "server", serverURL, "Server URL (e.g. https://example.com)")
-	fs.StringVar(&apiKey, "api-key", apiKey, "API key")
+	config.SecretVar(fs, &apiKey, "api-key", "API key")
 	fs.IntVar(&port, "port", port, "Local HTTP port on 127.0.0.1")
 	fs.IntVar(&count, "count", count, "Number of concurrent tunnel clients to run")
 	fs.DurationVar(&duration, "duration", duration, "Total soak run duration")

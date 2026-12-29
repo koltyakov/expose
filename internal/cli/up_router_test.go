@@ -1,11 +1,14 @@
 package cli
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -429,5 +432,71 @@ func TestStartUpLocalRouterPrefersLongestPathPrefix(t *testing.T) {
 	case got := <-rootReqs:
 		t.Fatalf("expected shorter prefix route to be skipped, got path %q", got)
 	default:
+	}
+}
+
+// An application may answer while it still reads the upload. The router must
+// pass both on at once, instead of swallowing the rest of the upload.
+func TestUpRouterPassesOnUploadDuringResponse(t *testing.T) {
+	t.Parallel()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		_ = rc.EnableFullDuplex()
+		_, _ = io.WriteString(w, "reading ")
+		_ = rc.Flush()
+		n, err := io.Copy(io.Discard, r.Body)
+		_, _ = fmt.Fprint(w, n, " ", err)
+	}))
+	defer upstream.Close()
+	_, port, err := startUpLocalRouter(t.Context(), []upLocalRoute{{
+		Name:       "app",
+		PathPrefix: "/",
+		LocalPort:  upstream.Listener.Addr().(*net.TCPAddr).Port,
+	}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		size  int
+		sized bool
+	}{
+		{"without Content-Length", 4 << 20, false},
+		{"small, with Content-Length", 64 << 10, true},
+		{"large, with Content-Length", 4 << 20, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			body, upload := io.Pipe()
+			responding := make(chan struct{})
+			go func() {
+				_, _ = upload.Write(make([]byte, tc.size/2))
+				select {
+				case <-responding:
+				case <-ctx.Done():
+				}
+				_, _ = upload.Write(make([]byte, tc.size/2))
+				_ = upload.Close()
+			}()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/", port), body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.sized {
+				req.ContentLength = int64(tc.size)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("no response during the upload: %v", err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			close(responding)
+			got, err := io.ReadAll(resp.Body)
+			if want := fmt.Sprintf("reading %d <nil>", tc.size); err != nil || resp.StatusCode != http.StatusOK || string(got) != want {
+				t.Fatalf("status %d, body %q, error %v, want body %q", resp.StatusCode, got, err, want)
+			}
+		})
 	}
 }

@@ -73,7 +73,7 @@ func pubCommand(ctx context.Context, args []string) error {
 	var root bool
 	fs.StringVar(&cfg.Profile, "profile", "", "Saved login profile (default when omitted)")
 	fs.StringVar(&cfg.ServerURL, "server", cfg.ServerURL, "Server URL")
-	fs.StringVar(&cfg.APIKey, "api-key", cfg.APIKey, "API key")
+	config.SecretVar(fs, &cfg.APIKey, "api-key", "API key")
 	fs.StringVar(&name, "domain", "", "Public subdomain label, or @ for the base domain; defaults to a persistent random hash")
 	fs.BoolVar(&root, "root", false, "Target the server's base domain itself, same as --domain=@ (service admin keys only)")
 	fs.DurationVar(&ttl, "ttl", 0, "Site lifetime, e.g. 24h. Use 0 for no expiry (service admins only). Defaults to 7 days for subdomains and no expiry for the root site")

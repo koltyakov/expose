@@ -44,7 +44,7 @@ func listCommand(ctx context.Context, args []string, out io.Writer) error {
 	var retention time.Duration
 	fs.StringVar(&cfg.Profile, "profile", "", "Saved login profile (default when omitted)")
 	fs.StringVar(&cfg.ServerURL, "server", cfg.ServerURL, "Server URL")
-	fs.StringVar(&cfg.APIKey, "api-key", cfg.APIKey, "API key")
+	config.SecretVar(fs, &cfg.APIKey, "api-key", "API key")
 	fs.BoolVar(&jsonOutput, "json", false, "Print JSON")
 	fs.DurationVar(&retention, "retention", domain.DefaultExposureRetention, "Hide inactive entries last seen longer ago than this duration (0 shows all)")
 	if err := fs.Parse(args); err != nil {

@@ -40,7 +40,7 @@ func serverVersionCommand(ctx context.Context, args []string, out io.Writer) err
 	}
 	fs.StringVar(&cfg.Profile, "profile", "", "Saved login profile (default when omitted)")
 	fs.StringVar(&cfg.ServerURL, "server", cfg.ServerURL, "Server URL")
-	fs.StringVar(&cfg.APIKey, "api-key", cfg.APIKey, "API key")
+	config.SecretVar(fs, &cfg.APIKey, "api-key", "API key")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

@@ -180,7 +180,7 @@ func ParseClientFlags(args []string) (ClientConfig, error) {
 	fs := flag.NewFlagSet("client", flag.ContinueOnError)
 	fs.StringVar(&cfg.Profile, "profile", "", "Saved login profile (default when omitted)")
 	fs.StringVar(&cfg.ServerURL, "server", cfg.ServerURL, "Server public URL (e.g. https://example.com)")
-	fs.StringVar(&cfg.APIKey, "api-key", cfg.APIKey, "API key")
+	SecretVar(fs, &cfg.APIKey, "api-key", "API key")
 	fs.StringVar(&cfg.Transport, "transport", cfg.Transport, "Tunnel transport: ws|quic")
 	fs.StringVar(&cfg.ProtectMode, "protect", cfg.ProtectMode, "Protect this tunnel; modes: form (default), basic or upstream-basic")
 	fs.IntVar(&cfg.LocalPort, "port", cfg.LocalPort, "Local upstream port on 127.0.0.1")
@@ -362,8 +362,8 @@ func ParseServerFlags(args []string) (ServerConfig, error) {
 	fs.IntVar(&cfg.DBMaxOpenConns, "db-max-open-conns", cfg.DBMaxOpenConns, "SQLite max open connections")
 	fs.IntVar(&cfg.DBMaxIdleConns, "db-max-idle-conns", cfg.DBMaxIdleConns, "SQLite max idle connections")
 	fs.StringVar(&cfg.BaseDomain, "domain", cfg.BaseDomain, "Public base domain, e.g. example.com")
-	fs.StringVar(&cfg.APIKeyPepper, "api-key-pepper", cfg.APIKeyPepper, "API key hash pepper override")
-	fs.StringVar(&cfg.AccessCookieSecret, "access-cookie-secret", cfg.AccessCookieSecret, "Secret used to sign protected-route access cookies")
+	SecretVar(fs, &cfg.APIKeyPepper, "api-key-pepper", "API key hash pepper override")
+	SecretVar(fs, &cfg.AccessCookieSecret, "access-cookie-secret", "Secret used to sign protected-route access cookies")
 	fs.StringVar(&cfg.TLSMode, "tls-mode", cfg.TLSMode, "TLS mode: auto|dynamic|wildcard")
 	fs.StringVar(&cfg.CertCacheDir, "cert-cache-dir", cfg.CertCacheDir, "TLS cert cache dir")
 	fs.StringVar(&cfg.TLSCertFile, "tls-cert-file", cfg.TLSCertFile, "Static TLS cert PEM file (optional, DNS-01 wildcard)")
@@ -496,6 +496,14 @@ func EnvOrDefault(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// SecretVar defines a string flag for a secret, with *p as its default. Unlike
+// flag.StringVar it keeps the default, often loaded from .env, out of the usage
+// text, which --help and every mistyped flag print.
+func SecretVar(fs *flag.FlagSet, p *string, name, usage string) {
+	fs.StringVar(p, name, *p, usage)
+	fs.Lookup(name).DefValue = ""
 }
 
 // envInt, envInt64, envDuration, and envBool are the strict variants used by

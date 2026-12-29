@@ -173,6 +173,9 @@ func (r *upLocalRouter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 				serveUpRedirect(w, req, route)
 				return
 			}
+			// Without this, net/http closes the request body once the response
+			// starts, which cuts off an application that still reads it.
+			_ = http.NewResponseController(w).EnableFullDuplex()
 			route.proxy.ServeHTTP(w, req)
 			return
 		}

@@ -45,7 +45,7 @@ func runHTTP(ctx context.Context, args []string) int {
 	fs.StringVar(&name, "domain", name, "Requested public subdomain (e.g. myapp)")
 	fs.StringVar(&protectMode, "protect", protectMode, "Protect this tunnel; modes: form (default), basic or upstream-basic")
 	fs.StringVar(&serverURL, "server", serverURL, "Server URL (e.g. https://example.com)")
-	fs.StringVar(&apiKey, "api-key", apiKey, "API key")
+	config.SecretVar(fs, &apiKey, "api-key", "API key")
 	fs.StringVar(&transport, "transport", transport, "Tunnel transport: ws|quic")
 	output := registerClientOutputFlags(fs)
 	if err := fs.Parse(args); err != nil {
@@ -121,7 +121,7 @@ func runStatic(ctx context.Context, args []string) int {
 	fs.BoolVar(&folders, "folders", folders, "Allow directory listings when no index.html is present")
 	fs.BoolVar(&spa, "spa", spa, "Fallback unresolved GET/HEAD routes to /index.html")
 	fs.StringVar(&serverURL, "server", serverURL, "Server URL (e.g. https://example.com)")
-	fs.StringVar(&apiKey, "api-key", apiKey, "API key")
+	config.SecretVar(fs, &apiKey, "api-key", "API key")
 	fs.StringVar(&transport, "transport", transport, "Tunnel transport: ws|quic")
 	fs.Var(&allowPatterns, "allow", "Allow blocked static paths matching a glob pattern (repeatable, e.g. .well-known/**)")
 	output := registerClientOutputFlags(fs)
@@ -249,7 +249,7 @@ func runClientLogin(ctx context.Context, args []string) int {
 	serverURL := envOr("EXPOSE_DOMAIN", "")
 	apiKey := envOr("EXPOSE_API_KEY", "")
 	fs.StringVar(&serverURL, "server", serverURL, "Server URL (e.g. https://example.com)")
-	fs.StringVar(&apiKey, "api-key", apiKey, "API key")
+	config.SecretVar(fs, &apiKey, "api-key", "API key")
 	if err := fs.Parse(args); err != nil {
 		return flagParseExitCode(err, "")
 	}

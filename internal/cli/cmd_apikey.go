@@ -9,6 +9,7 @@ import (
 	"os"
 
 	"github.com/koltyakov/expose/internal/auth"
+	"github.com/koltyakov/expose/internal/config"
 	"github.com/koltyakov/expose/internal/store/sqlite"
 )
 
@@ -54,12 +55,13 @@ func parseAPIKeyFlags(fs *flag.FlagSet, args []string) error {
 
 func runAPIKeyCreate(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("apikey-create", flag.ContinueOnError)
-	var dbPath, name, pepper string
+	var dbPath, name string
+	pepper := envOr("EXPOSE_API_KEY_PEPPER", "")
 	var tunnelLimit int
 	var admin bool
 	fs.StringVar(&dbPath, "db", defaultDBPath(), "sqlite db path")
 	fs.StringVar(&name, "name", "default", "key label")
-	fs.StringVar(&pepper, "api-key-pepper", envOr("EXPOSE_API_KEY_PEPPER", ""), "hash pepper override")
+	config.SecretVar(fs, &pepper, "api-key-pepper", "hash pepper override")
 	fs.IntVar(&tunnelLimit, "tunnel-limit", defaultTunnelLimit, "max active tunnels for this key (-1 = unlimited)")
 	fs.BoolVar(&admin, "admin", false, "service admin key: may publish the root site and sites without expiry")
 	if err := parseAPIKeyFlags(fs, args); err != nil {

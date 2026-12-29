@@ -16,6 +16,9 @@ import (
 )
 
 func TestSiteUploadOutlivesOrdinaryDeadlines(t *testing.T) {
+	// Go applies the server's timeouts to the TLS handshake as well, which takes
+	// more than 100ms on a busy CI runner.
+	const deadline, pause = time.Second, 250 * time.Millisecond
 	for _, h2 := range []bool{false, true} {
 		for _, incremental := range []bool{false, true} {
 			name := "http1/full"
@@ -28,12 +31,12 @@ func TestSiteUploadOutlivesOrdinaryDeadlines(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
 				srv, st := newIncrementalTestServer(t)
-				srv.cfg.RequestTimeout = 100 * time.Millisecond
-				srv.cfg.PublishUploadIdleTimeout = 500 * time.Millisecond
+				srv.cfg.RequestTimeout = deadline
+				srv.cfg.PublishUploadIdleTimeout = deadline
 				srv.cfg.WAFEnabled = true
 				server := httptest.NewUnstartedServer(srv.httpHandler())
-				server.Config.ReadTimeout = 100 * time.Millisecond
-				server.Config.WriteTimeout = 100 * time.Millisecond
+				server.Config.ReadTimeout = deadline
+				server.Config.WriteTimeout = deadline
 				server.EnableHTTP2 = h2
 				server.StartTLS()
 				defer server.Close()
@@ -73,7 +76,7 @@ func TestSiteUploadOutlivesOrdinaryDeadlines(t *testing.T) {
 					const chunks = 6
 					for i := range chunks {
 						if i > 0 {
-							time.Sleep(150 * time.Millisecond)
+							time.Sleep(pause)
 						}
 						if _, err := writer.Write(data[len(data)*i/chunks : len(data)*(i+1)/chunks]); err != nil {
 							return
@@ -81,7 +84,7 @@ func TestSiteUploadOutlivesOrdinaryDeadlines(t *testing.T) {
 					}
 				}()
 				client := server.Client()
-				client.Timeout = 5 * time.Second
+				client.Timeout = 15 * time.Second
 				resp, err := client.Do(req)
 				if err != nil {
 					t.Fatal(err)

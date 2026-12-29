@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/koltyakov/expose/internal/access"
+	"github.com/koltyakov/expose/internal/config"
 )
 
 func runAuth(ctx context.Context, args []string) int {
@@ -41,7 +42,7 @@ func runAuthCurl(ctx context.Context, args []string) int {
 
 	fs.StringVar(&targetURL, "url", targetURL, "Protected public URL to authenticate against")
 	fs.StringVar(&user, "user", user, "Access-form username")
-	fs.StringVar(&password, "password", password, "Access-form password")
+	config.SecretVar(fs, &password, "password", "Access-form password")
 	fs.BoolVar(&insecure, "insecure", insecure, "Skip TLS verification (useful for local sslip.io testing)")
 	fs.StringVar(&format, "format", format, "Output format: curl|header|cookie")
 	if err := fs.Parse(args); err != nil {

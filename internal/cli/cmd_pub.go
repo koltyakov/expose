@@ -157,9 +157,10 @@ func pubCommand(ctx context.Context, args []string) error {
 	}
 	endpoint := strings.TrimRight(server, "/") + serviceapi.Sites
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	if action == "connect" {
+	switch action {
+	case "connect":
 		client.Timeout = 10 * time.Second
-	} else if action == "delete" {
+	case "delete":
 		client.Timeout = 5 * time.Minute
 	}
 	siteTarget := name

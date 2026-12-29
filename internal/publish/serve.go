@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -98,12 +99,13 @@ func ServeWithOptions(w http.ResponseWriter, r *http.Request, dir string, opts S
 		// changes even when two uploads have identical sizes and timestamps.
 		validator := dir + "\x00" + candidate
 		var content io.ReadSeeker = f
+		out := &publicationContentWriter{ResponseWriter: w}
 		if opts.WS && isHTML(f, candidate) {
 			validator += "\x00" + presenceHTMLScript
 			content = io.NewSectionReader(presenceHTML{file: f, size: info.Size()}, 0, info.Size()+int64(len(presenceHTMLScript)))
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		} else if typ := compressibleType(candidate); typ != "" && info.Size() >= precompressMinBytes {
-			if gz := openPrecompressed(root, candidate); gz != nil {
+		} else if typ := gzipType(candidate, info.Size()); typ != "" {
+			if gz, size := openPrecompressed(root, candidate); gz != nil {
 				defer func() { _ = gz.Close() }()
 				// Either representation may be served from this URL.
 				w.Header().Add("Vary", "Accept-Encoding")
@@ -111,6 +113,7 @@ func ServeWithOptions(w http.ResponseWriter, r *http.Request, dir string, opts S
 				if acceptsGzip(r) && r.Header.Get("Range") == "" {
 					validator += "\x00gzip"
 					content = gz
+					out.gzipSize = size
 					w.Header().Set("Content-Encoding", "gzip")
 					w.Header().Set("Content-Type", typ)
 				}
@@ -120,7 +123,7 @@ func ServeWithOptions(w http.ResponseWriter, r *http.Request, dir string, opts S
 		w.Header().Set("ETag", fmt.Sprintf(`"%x"`, etag))
 		w.Header().Set("Cache-Control", "no-cache")
 		ready()
-		http.ServeContent(&publicationContentWriter{ResponseWriter: w}, r, candidate, info.ModTime(), content)
+		http.ServeContent(out, r, candidate, info.ModTime(), content)
 		return
 	}
 	ready()
@@ -131,6 +134,10 @@ func ServeWithOptions(w http.ResponseWriter, r *http.Request, dir string, opts S
 // point it commits any error, including precondition failures.
 type publicationContentWriter struct {
 	http.ResponseWriter
+	// gzipSize is the size of the gzip variant being served, or 0. ServeContent
+	// omits Content-Length for encoded content, as it may be compressed on the
+	// fly, but here the encoded size is known.
+	gzipSize    int64
 	wroteHeader bool
 }
 
@@ -142,6 +149,10 @@ func (w *publicationContentWriter) WriteHeader(status int) {
 	}
 	if status >= http.StatusBadRequest {
 		w.Header().Set("Cache-Control", "no-store")
+	}
+	// Other statuses do not carry the variant as their body.
+	if status == http.StatusOK && w.gzipSize > 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(w.gzipSize, 10))
 	}
 	if status >= 200 || status == http.StatusSwitchingProtocols {
 		w.wroteHeader = true
@@ -183,17 +194,18 @@ var copyBufferPool = sync.Pool{New: func() any {
 	return &b
 }}
 
-// openPrecompressed opens the gzip variant of name, or returns nil.
-func openPrecompressed(root *os.Root, name string) *os.File {
+// openPrecompressed opens the gzip variant of name and returns its size, or nil.
+func openPrecompressed(root *os.Root, name string) (*os.File, int64) {
 	f, err := root.Open(precompressedName(name))
 	if err != nil {
-		return nil
+		return nil, 0
 	}
-	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
 		_ = f.Close()
-		return nil
+		return nil, 0
 	}
-	return f
+	return f, info.Size()
 }
 
 func isHTML(f *os.File, name string) bool {

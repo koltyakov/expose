@@ -17,24 +17,32 @@ import (
 	"github.com/koltyakov/expose/internal/tunnelproto"
 )
 
+// A slow application takes 4 MiB/s, so the 16 MiB that a client queues last for
+// longer than slowUploadTimeout. A busy CI runner can hold up an upload for more
+// than a second, so the timeout must not be much shorter.
+const (
+	slowUploadTimeout = 3 * time.Second
+	slowUploadSize    = 20 << 20
+	slowUploadPiece   = 512 << 10
+	slowUploadPause   = 125 * time.Millisecond
+)
+
 // The server may have sent a whole upload long before a slow application takes
 // it. As long as that goes on, the request timeout must not expire.
 func TestTunnelEndToEndSteadySlowUpload(t *testing.T) {
-	// The application takes 8 MiB/s, so what the client queues at the end lasts
-	// for longer than the timeout.
-	const timeout, size, piece, pause = time.Second, 28 << 20, 1 << 20, 125 * time.Millisecond
+	const timeout, size = slowUploadTimeout, slowUploadSize
 	for _, transport := range allTunnelTransports {
 		t.Run(transport, func(t *testing.T) {
 			t.Parallel()
 			h := newEndToEndConfiguredTunnel(t, transport, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var received int64
 				for {
-					n, err := io.CopyN(io.Discard, r.Body, piece)
+					n, err := io.CopyN(io.Discard, r.Body, slowUploadPiece)
 					received += n
 					if err != nil {
 						break
 					}
-					time.Sleep(pause)
+					time.Sleep(slowUploadPause)
 				}
 				if r.URL.Path == "/stuck" {
 					<-r.Context().Done()
@@ -64,7 +72,7 @@ func TestTunnelEndToEndSteadySlowUpload(t *testing.T) {
 // The idle limit is for exchanges where nothing moves. An application may send
 // its headers early and answer only once it has read the upload.
 func TestTunnelEndToEndUploadIsNotIdle(t *testing.T) {
-	const limit, size = time.Second, 28 << 20
+	const limit, size = slowUploadTimeout, slowUploadSize
 	for _, transport := range allTunnelTransports {
 		t.Run(transport, func(t *testing.T) {
 			t.Parallel()
@@ -75,12 +83,12 @@ func TestTunnelEndToEndUploadIsNotIdle(t *testing.T) {
 				_ = rc.Flush()
 				var received int64
 				for {
-					n, err := io.CopyN(io.Discard, r.Body, 1<<20)
+					n, err := io.CopyN(io.Discard, r.Body, slowUploadPiece)
 					received += n
 					if err != nil {
 						break
 					}
-					time.Sleep(125 * time.Millisecond)
+					time.Sleep(slowUploadPause)
 				}
 				if r.URL.Path == "/quiet" {
 					<-r.Context().Done()
@@ -95,7 +103,7 @@ func TestTunnelEndToEndUploadIsNotIdle(t *testing.T) {
 					size int
 				}{
 					"slow application": {io.LimitReader(&patternReader{}, size), size},
-					"slow visitor":     {&trickle{pieces: 8, piece: 8 << 10, pause: 250 * time.Millisecond}, 8 * 8 << 10},
+					"slow visitor":     {&trickle{pieces: 8, piece: 8 << 10, pause: 500 * time.Millisecond}, 8 * 8 << 10},
 				} {
 					got := h.exchange(t, client, http.MethodPost, "/", body.Reader)
 					if got.status != http.StatusOK || got.bodyErr != nil || got.body != fmt.Sprintf("reading %d", body.size) {

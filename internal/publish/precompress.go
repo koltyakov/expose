@@ -22,6 +22,11 @@ const PrecompressedDir = ".expose-gz"
 // extra stat and the Vary header.
 const precompressMinBytes = 1024
 
+// maxGzipDownloadBytes is the size above which data downloads are served
+// uncompressed. Chrome does not show a download's total size when the response
+// is gzip-encoded, even with a Content-Length.
+const maxGzipDownloadBytes = 10 << 20
+
 // compressibleTypes lists media types, besides text/*, worth precompressing.
 var compressibleTypes = map[string]bool{
 	"application/javascript":        true,
@@ -57,6 +62,22 @@ func compressibleType(name string) string {
 	return ""
 }
 
+// gzipType returns the Content-Type for a file of this name and size when it is
+// served from a gzip variant, or "". Scripts, styles and WebAssembly are page
+// resources without a visible progress bar, so they compress at any size.
+func gzipType(name string, size int64) string {
+	if size < precompressMinBytes {
+		return ""
+	}
+	if size > maxGzipDownloadBytes {
+		switch strings.ToLower(path.Ext(name)) {
+		case ".csv", ".txt", ".json":
+			return ""
+		}
+	}
+	return compressibleType(name)
+}
+
 func precompressedName(name string) string {
 	return PrecompressedDir + "/" + name + ".gz"
 }
@@ -78,7 +99,7 @@ func Precompress(dir, baseDir string, maxBytes int64) error {
 	defer func() { _ = root.Close() }()
 	var names []string
 	if _, err := walkPublicFiles(root, nil, func(name string, info os.FileInfo) {
-		if info.Size() >= precompressMinBytes && compressibleType(name) != "" {
+		if gzipType(name, info.Size()) != "" {
 			names = append(names, name)
 		}
 	}); err != nil {

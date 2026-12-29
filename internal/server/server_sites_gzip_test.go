@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -42,6 +43,9 @@ func TestPublishedSiteServesGzipCopies(t *testing.T) {
 		srv.handlePublic(w, r)
 		if w.Code != http.StatusOK || w.Header().Get("Content-Encoding") != "gzip" {
 			t.Fatalf("%s: HTTP %d with Content-Encoding %q", name, w.Code, w.Header().Get("Content-Encoding"))
+		}
+		if got, size := w.Header().Get("Content-Length"), strconv.Itoa(w.Body.Len()); got != size {
+			t.Fatalf("%s: Content-Length %q, want %s", name, got, size)
 		}
 		zr, err := gzip.NewReader(w.Body)
 		if err != nil {

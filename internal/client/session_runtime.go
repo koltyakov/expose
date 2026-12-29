@@ -100,6 +100,7 @@ type clientSessionRuntime struct {
 	requestSem chan struct{}
 	requestMu  sync.Mutex
 	reqCancel  map[string]context.CancelFunc
+	abandoned  map[string]struct{} // see abandonRequest
 
 	pingSentMu sync.Mutex
 	pingSentAt time.Time
@@ -117,6 +118,8 @@ type clientSessionRuntime struct {
 
 	streamedMu       sync.Mutex
 	streamedReqState map[string]*streamedRequestState
+
+	responses responseFlows
 }
 
 func newClientSessionRuntimeFromConn(c *Client, parentCtx context.Context, localBase *url.URL, conn sessionTransportConn) (*clientSessionRuntime, error) {
@@ -238,6 +241,11 @@ func (rt *clientSessionRuntime) handleMessage(msg tunnelproto.Message) error {
 		rt.handleReqBodyEnd(msg.BodyChunk)
 	case tunnelproto.KindReqCancel:
 		rt.handleRequestCancel(msg.ReqCancel)
+	case tunnelproto.KindRespAck:
+		if msg.RespAck != nil {
+			rt.responses.resize(msg.RespAck.Window)
+			rt.responses.acknowledge(msg.RespAck.ID, msg.RespAck.Chunks)
+		}
 	case tunnelproto.KindWSOpen:
 		open := msg.WSOpen
 		rt.requestWG.Go(func() { rt.handleWSOpen(open) })
@@ -352,6 +360,7 @@ func (rt *clientSessionRuntime) handleRequest(req *tunnelproto.HTTPRequest) {
 	}
 	reqCtx, cancel := requestContext(rt.ctx, &reqCopy)
 	rt.storeRequestCancel(reqCopy.ID, cancel)
+	flow := rt.responses.open(reqCopy.ID, reqCopy.ResponseWindow)
 	admitted := false
 	select {
 	case rt.requestSem <- struct{}{}:
@@ -363,7 +372,9 @@ func (rt *clientSessionRuntime) handleRequest(req *tunnelproto.HTTPRequest) {
 	go func(forwardReq tunnelproto.HTTPRequest, streamedBody <-chan []byte, hasSlot bool) {
 		defer rt.requestWG.Done()
 		defer rt.deleteRequestCancel(forwardReq.ID)
+		defer rt.reportAbandoned(forwardReq.ID)
 		defer rt.closeAndRemoveStreamedRequest(forwardReq.ID)
+		defer flow.finish()
 		defer cancel()
 
 		if !hasSlot {
@@ -379,6 +390,9 @@ func (rt *clientSessionRuntime) handleRequest(req *tunnelproto.HTTPRequest) {
 		defer func() { <-rt.requestSem }()
 
 		rt.client.forwardAndSend(reqCtx, rt.localBase, &forwardReq, streamedBody, rt.writeJSON, func(id string, payload []byte) error {
+			if err := flow.reserve(reqCtx, len(payload)); err != nil {
+				return err
+			}
 			return rt.writeBinary(tunnelproto.BinaryFrameRespBody, id, 0, payload)
 		})
 	}(reqCopy, bodyCh, admitted)
@@ -398,7 +412,7 @@ func (rt *clientSessionRuntime) handleReqBody(chunk *tunnelproto.BodyChunk) erro
 	data, err := chunk.Payload()
 	if err != nil {
 		tunnelproto.ReleaseBodyChunk(chunk.Data)
-		rt.cancelRequest(chunk.ID)
+		rt.abandonRequest(chunk.ID)
 		return nil
 	}
 
@@ -407,7 +421,7 @@ func (rt *clientSessionRuntime) handleReqBody(chunk *tunnelproto.BodyChunk) erro
 	}
 
 	tunnelproto.ReleaseBodyChunk(data)
-	rt.cancelRequest(chunk.ID)
+	rt.abandonRequest(chunk.ID)
 	if rt.client.log != nil {
 		rt.client.log.Warn("dropping stalled streamed request body", "request_id", chunk.ID)
 	}
@@ -469,6 +483,7 @@ func (rt *clientSessionRuntime) handleRequestCancel(cancelMsg *tunnelproto.Reque
 		return
 	}
 	rt.cancelRequest(cancelMsg.ID)
+	rt.responses.cancel(cancelMsg.ID)
 }
 
 func (rt *clientSessionRuntime) storeRequestCancel(id string, cancel context.CancelFunc) {
@@ -494,7 +509,39 @@ func (rt *clientSessionRuntime) deleteRequestCancel(id string) {
 
 	rt.requestMu.Lock()
 	delete(rt.reqCancel, id)
+	delete(rt.abandoned, id)
 	rt.requestMu.Unlock()
+}
+
+// abandonRequest cancels a request that the server still waits for. Its
+// forwarding goroutine tells the server, whatever it was doing.
+func (rt *clientSessionRuntime) abandonRequest(id string) {
+	id = strings.TrimSpace(id)
+	rt.requestMu.Lock()
+	if _, running := rt.reqCancel[id]; running {
+		if rt.abandoned == nil {
+			rt.abandoned = make(map[string]struct{})
+		}
+		rt.abandoned[id] = struct{}{}
+	}
+	rt.requestMu.Unlock()
+	rt.cancelRequest(id)
+}
+
+// reportAbandoned ends an abandoned request on the server, which would
+// otherwise keep the visitor waiting until its timeout. The server ignores
+// this if the response has already ended.
+func (rt *clientSessionRuntime) reportAbandoned(id string) {
+	rt.requestMu.Lock()
+	_, abandoned := rt.abandoned[strings.TrimSpace(id)]
+	rt.requestMu.Unlock()
+	if !abandoned || rt.writer == nil {
+		return
+	}
+	_ = rt.writer.WriteJSONWait(tunnelproto.Message{
+		Kind:      tunnelproto.KindRespBodyEnd,
+		BodyChunk: &tunnelproto.BodyChunk{ID: id, Error: "request cancelled by client"},
+	})
 }
 
 func (rt *clientSessionRuntime) cancelRequest(id string) {

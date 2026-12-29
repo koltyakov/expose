@@ -382,6 +382,7 @@ func (s *Server) readLoop(sess *session) {
 		}
 		sess.closeH3StreamPool()
 		sess.closePending()
+		s.closeResponseWindow(sess)
 		sess.closeWSPending()
 		s.routeLifecycleMu.Lock()
 		removedCurrent := s.removeSessionIfCurrent(sess)

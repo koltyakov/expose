@@ -141,6 +141,31 @@ func (p *WritePump) WriteJSONAsync(msg tunnelproto.Message) error {
 	}
 }
 
+// WriteJSONWait writes msg on the control lane, waiting as long as it takes
+// for room. The other writers treat a lane that stays full as a dead peer and
+// close the pump. This one is for messages that a stalled peer may simply
+// receive later. Callers should send them one at a time to leave the lane to
+// others.
+func (p *WritePump) WriteJSONWait(msg tunnelproto.Message) error {
+	if p.closed.Load() {
+		return ErrWritePumpClosed
+	}
+	// Not pooled: a request that is queued while the pump stops may never be
+	// completed, and then still refers to this.
+	done := &writeCompletion{ch: make(chan error, 1)}
+	select {
+	case p.high <- &writeRequest{msg: msg, done: done}:
+	case <-p.stop:
+		return ErrWritePumpClosed
+	}
+	select {
+	case err := <-done.ch:
+		return err
+	case <-p.done:
+		return ErrWritePumpClosed
+	}
+}
+
 func (p *WritePump) WriteBinaryFrame(frameKind byte, id string, wsMessageType int, payload []byte) error {
 	return p.enqueue(writeRequest{
 		frameKind:     frameKind,

@@ -136,7 +136,7 @@ const DefaultPublishMaxConcurrentUploadsPerKey = 2
 // Queued response budgets apply to streamed HTTP body buffers waiting for public
 // consumers on multiplexed tunnels, not to total transfer sizes.
 const DefaultMaxQueuedResponseBytes int64 = 128 << 20
-const DefaultMaxQueuedResponseBytesPerTunnel int64 = 16 << 20
+const DefaultMaxQueuedResponseBytesPerTunnel int64 = 32 << 20
 const defaultServerCertCacheDir = "./cert"
 
 // ParseClientFlags parses CLI flags and env vars into a [ClientConfig].

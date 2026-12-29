@@ -138,6 +138,7 @@ type Server struct {
 	connectionsTotal     atomic.Int64
 	shutdownNanos        atomic.Int64
 	queuedResponses      byteBudget
+	responseLoans        byteBudget // see responseWindow
 	queuedWebSockets     bytebudget.Counter
 	responseQueueRejects atomic.Int64
 
@@ -188,6 +189,8 @@ type session struct {
 	lastSeenUnixNano atomic.Int64
 	closing          atomic.Bool
 	queuedResponses  byteBudget
+	window           responseWindow
+	acks             responseAcks
 	queuedWebSockets bytebudget.Counter
 }
 
@@ -196,6 +199,9 @@ type sessionWriter interface {
 	// WriteJSONAsync queues a control message without waiting for the write
 	// to complete, for callers that must not block (see the read loop).
 	WriteJSONAsync(tunnelproto.Message) error
+	// WriteJSONWait waits for room in the control queue without giving up on
+	// the tunnel.
+	WriteJSONWait(tunnelproto.Message) error
 	WriteBinaryFrame(byte, string, int, []byte) error
 	Close()
 }
@@ -329,6 +335,9 @@ func New(cfg config.ServerConfig, store *sqlite.Store, logger *slog.Logger, vers
 		rejectionLogLimiter: newConfiguredRateLimiter(1, 5, 0),
 		bypassFailureLogs:   repeatLimiter{window: bypassFailureLogWindow},
 	}
+	// Half the budget can be lent to fast downloads. The rest is for what
+	// every tunnel and response may queue without a loan.
+	s.responseLoans.limit = s.queuedResponses.limit / 2
 	s.initBypasses(store)
 	return s
 }

@@ -3,7 +3,9 @@ package tunneltransport
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/koltyakov/expose/internal/tunnelproto"
@@ -430,4 +432,59 @@ func TestWritePumpDoesNotStarveDataLane(t *testing.T) {
 	if dataWrites == 0 {
 		t.Error("no data frames were written")
 	}
+}
+
+// A lane that stays full longer than the enqueue timeout closes the pump for
+// the other writers, but not for WriteJSONWait.
+func TestWriteJSONWaitOutlastsFullControlLane(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var written atomic.Int32
+		pump := NewWritePump(func(writeRequest) error {
+			<-release
+			written.Add(1)
+			return nil
+		}, nil, 1, 1, time.Second, time.Second)
+		defer pump.Close()
+
+		const messages = 5
+		done := make(chan error, messages)
+		for range messages {
+			go func() { done <- pump.WriteJSONWait(tunnelproto.Message{Kind: tunnelproto.KindRespAck}) }()
+		}
+		time.Sleep(time.Minute)
+		close(release)
+		for range messages {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if written.Load() != messages {
+			t.Fatalf("wrote %d messages, want %d", written.Load(), messages)
+		}
+	})
+}
+
+func TestWriteJSONWaitEndsWithPump(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		pump := NewWritePump(func(writeRequest) error { <-release; return nil }, func() { close(release) }, 1, 1, time.Second, time.Second)
+		done := make(chan error, 3)
+		for range cap(done) {
+			go func() { done <- pump.WriteJSONWait(tunnelproto.Message{Kind: tunnelproto.KindRespAck}) }()
+		}
+		synctest.Wait()
+		pump.Close()
+		closed := 0
+		for range cap(done) {
+			if err := <-done; errors.Is(err, ErrWritePumpClosed) {
+				closed++
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if closed < 2 { // the message being written may still succeed
+			t.Fatalf("%d writers learned that the pump closed, want at least 2", closed)
+		}
+	})
 }

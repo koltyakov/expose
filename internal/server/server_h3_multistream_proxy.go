@@ -75,7 +75,8 @@ func (s *Server) proxyPublicHTTPH3MultiStream(w http.ResponseWriter, r *http.Req
 
 	useV2 := sess.usesH3StreamV2()
 	writeMsg := func(msg tunnelproto.Message) error { return writeH3StreamJSON(stream, msg, useV2) }
-	streamed, err := s.sendRequestHead(reqID, r, requestHeaders, writeMsg)
+	// The worker stream has QUIC flow control of its own.
+	streamed, err := s.sendRequestHead(reqID, r, requestHeaders, 0, writeMsg)
 	if err != nil {
 		requeue = false
 		s.writeUploadFailure(w, r, err)

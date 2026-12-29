@@ -402,6 +402,8 @@ func (c *Client) forwardAndSend(
 			Status:   resp.StatusCode,
 			Headers:  respHeaders,
 			Streamed: true,
+
+			FlowControl: req.ResponseWindow > 0,
 		},
 	}); err != nil {
 		c.logForwardResult(req, resp.StatusCode, started)

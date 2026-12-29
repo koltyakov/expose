@@ -25,6 +25,7 @@ const (
 	KindReqBodyEnd  = "req_body_end"
 	KindRespBody    = "resp_body"
 	KindRespBodyEnd = "resp_body_end"
+	KindRespAck     = "resp_ack"
 	KindWSOpen      = "ws_open"
 	KindWSOpenAck   = "ws_open_ack"
 	KindWSData      = "ws_data"
@@ -68,6 +69,7 @@ const (
 	frameKindWorkerCtrl
 	frameKindError
 	frameKindClose
+	frameKindRespAck
 )
 
 // Message is the top-level envelope exchanged on the tunnel WebSocket.
@@ -77,6 +79,7 @@ type Message struct {
 	Response   *HTTPResponse  `json:"response,omitempty"`
 	ReqCancel  *RequestCancel `json:"req_cancel,omitempty"`
 	BodyChunk  *BodyChunk     `json:"body_chunk,omitempty"`
+	RespAck    *ResponseAck   `json:"resp_ack,omitempty"`
 	WSOpen     *WSOpen        `json:"ws_open,omitempty"`
 	WSOpenAck  *WSOpenAck     `json:"ws_open_ack,omitempty"`
 	WSData     *WSData        `json:"ws_data,omitempty"`
@@ -98,6 +101,10 @@ type HTTPRequest struct {
 	Body      []byte              `json:"-"`
 	Streamed  bool                `json:"streamed,omitempty"`
 	TimeoutMs int                 `json:"timeout_ms,omitempty"`
+	// ResponseWindow offers flow control for a streamed response: how much
+	// retained chunk capacity all responses on this tunnel may have
+	// unacknowledged together. Zero means the server does not support it.
+	ResponseWindow int64 `json:"response_window,omitempty"`
 }
 
 // HTTPResponse is the client's reply to a forwarded [HTTPRequest].
@@ -108,6 +115,18 @@ type HTTPResponse struct {
 	BodyB64  string              `json:"body_b64,omitempty"`
 	Body     []byte              `json:"-"`
 	Streamed bool                `json:"streamed,omitempty"`
+	// FlowControl accepts the request's ResponseWindow. The server sends
+	// [KindRespAck] only then, because older clients reject unknown frames.
+	FlowControl bool `json:"flow_control,omitempty"`
+}
+
+// ResponseAck tells the client that the visitor has received the oldest
+// unacknowledged chunks of a streamed response. Window, if set, replaces the
+// ResponseWindow offered before. An ack for no response only does that.
+type ResponseAck struct {
+	ID     string `json:"id"`
+	Chunks int    `json:"chunks"`
+	Window int64  `json:"window,omitempty"`
 }
 
 // RequestCancel instructs the client to cancel an in-flight forwarded HTTP
@@ -188,12 +207,21 @@ type requestMeta struct {
 	Headers   map[string][]string `json:"headers,omitempty"`
 	Streamed  bool                `json:"streamed,omitempty"`
 	TimeoutMs int                 `json:"timeout_ms,omitempty"`
+
+	ResponseWindow int64 `json:"response_window,omitempty"`
 }
 
 type responseMeta struct {
 	Status   int                 `json:"status"`
 	Headers  map[string][]string `json:"headers,omitempty"`
 	Streamed bool                `json:"streamed,omitempty"`
+
+	FlowControl bool `json:"flow_control,omitempty"`
+}
+
+type responseAckMeta struct {
+	Chunks int   `json:"chunks"`
+	Window int64 `json:"window,omitempty"`
 }
 
 type wsOpenMeta struct {
@@ -384,35 +412,45 @@ const maxFramePrealloc = 1 << 20
 // plain allocation.
 const bodyChunkBufSize = 256*1024 + 1
 
-// Size classes keep retained memory proportional to the decoded chunk.
-func newChunkPool(size int) *sync.Pool {
-	return &sync.Pool{New: func() any {
-		b := make([]byte, size)
-		return &b
-	}}
+// chunkSizes are the pooled buffer sizes. Retained memory stays proportional
+// to the decoded chunk, which also decides how much of a response window a
+// chunk takes up.
+var chunkSizes = [...]int{4 << 10, 32 << 10, 64 << 10, 128 << 10, bodyChunkBufSize}
+
+var chunkPools = func() (pools [len(chunkSizes)]*sync.Pool) {
+	for i, size := range chunkSizes {
+		pools[i] = &sync.Pool{New: func() any {
+			b := make([]byte, size)
+			return &b
+		}}
+	}
+	return pools
+}()
+
+// BodyChunkCapacity returns the buffer capacity a received body chunk of n
+// bytes occupies, which is what its receiver charges to a queue budget.
+func BodyChunkCapacity(n int) int64 {
+	if n <= 0 {
+		return 0
+	}
+	for _, size := range chunkSizes {
+		if n <= size {
+			return int64(size)
+		}
+	}
+	return int64(n)
 }
-
-const smallChunkSize = 4 << 10
-const mediumChunkSize = 32 << 10
-
-var smallChunks = newChunkPool(smallChunkSize)
-var mediumChunks = newChunkPool(mediumChunkSize)
-var bodyChunkPool = newChunkPool(bodyChunkBufSize)
 
 func getBodyChunkBuf(n int) []byte {
 	if n <= 0 {
 		return nil
 	}
-	if n <= smallChunkSize {
-		return (*smallChunks.Get().(*[]byte))[:n]
+	for i, size := range chunkSizes {
+		if n <= size {
+			return (*chunkPools[i].Get().(*[]byte))[:n]
+		}
 	}
-	if n <= mediumChunkSize {
-		return (*mediumChunks.Get().(*[]byte))[:n]
-	}
-	if n > bodyChunkBufSize {
-		return make([]byte, n)
-	}
-	return (*bodyChunkPool.Get().(*[]byte))[:n]
+	return make([]byte, n)
 }
 
 // ReleaseBodyChunk returns a req_body/resp_body payload to the internal buffer
@@ -420,19 +458,13 @@ func getBodyChunkBuf(n int) []byte {
 // out or copied); the slice must not be used afterwards. Slices that did not
 // come from the pool are ignored, so callers do not need to track provenance.
 func ReleaseBodyChunk(b []byte) {
-	var pool *sync.Pool
-	switch cap(b) {
-	case smallChunkSize:
-		pool = smallChunks
-	case mediumChunkSize:
-		pool = mediumChunks
-	case bodyChunkBufSize:
-		pool = bodyChunkPool
-	default:
-		return
+	for i, size := range chunkSizes {
+		if cap(b) == size {
+			buf := b[:size]
+			chunkPools[i].Put(&buf)
+			return
+		}
 	}
-	buf := b[:cap(b)]
-	pool.Put(&buf)
 }
 
 // readFrameID reads the frame id section, keeping typical short ids off the
@@ -642,6 +674,8 @@ func encodeMessageFrame(msg Message) (encodedFrame, error) {
 			Headers:   msg.Request.Headers,
 			Streamed:  msg.Request.Streamed,
 			TimeoutMs: msg.Request.TimeoutMs,
+
+			ResponseWindow: msg.Request.ResponseWindow,
 		})
 		if err != nil {
 			return encodedFrame{}, err
@@ -659,11 +693,22 @@ func encodeMessageFrame(msg Message) (encodedFrame, error) {
 			Status:   msg.Response.Status,
 			Headers:  msg.Response.Headers,
 			Streamed: msg.Response.Streamed,
+
+			FlowControl: msg.Response.FlowControl,
 		})
 		if err != nil {
 			return encodedFrame{}, err
 		}
 		return newEncodedFrame(frameKindResponse, msg.Response.ID, 0, meta, body)
+	case KindRespAck:
+		if msg.RespAck == nil {
+			return encodedFrame{}, errors.New("response ack payload is required")
+		}
+		meta, err := json.Marshal(responseAckMeta{Chunks: msg.RespAck.Chunks, Window: msg.RespAck.Window})
+		if err != nil {
+			return encodedFrame{}, err
+		}
+		return newEncodedFrame(frameKindRespAck, msg.RespAck.ID, 0, meta, nil)
 	case KindReqCancel:
 		if msg.ReqCancel == nil {
 			return encodedFrame{}, errors.New("request cancel payload is required")
@@ -865,6 +910,8 @@ func decodeFrameParts(frameKind byte, id string, wsMsgType int, meta, payload []
 				Body:      payload,
 				Streamed:  request.Streamed,
 				TimeoutMs: request.TimeoutMs,
+
+				ResponseWindow: request.ResponseWindow,
 			},
 		}, nil
 	case frameKindResponse:
@@ -880,8 +927,16 @@ func decodeFrameParts(frameKind byte, id string, wsMsgType int, meta, payload []
 				Headers:  response.Headers,
 				Body:     payload,
 				Streamed: response.Streamed,
+
+				FlowControl: response.FlowControl,
 			},
 		}, nil
+	case frameKindRespAck:
+		var ack responseAckMeta
+		if err := decodeFrameMeta(meta, &ack); err != nil {
+			return Message{}, err
+		}
+		return Message{Kind: KindRespAck, RespAck: &ResponseAck{ID: id, Chunks: ack.Chunks, Window: ack.Window}}, nil
 	case frameKindReqCancel:
 		return Message{Kind: KindReqCancel, ReqCancel: &RequestCancel{ID: id}}, nil
 	case frameKindReqBody:

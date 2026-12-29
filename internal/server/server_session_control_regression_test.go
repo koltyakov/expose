@@ -34,6 +34,9 @@ func (w *blockedRegressionSessionWriter) WriteJSONAsync(msg tunnelproto.Message)
 	w.async <- msg
 	return nil
 }
+func (w *blockedRegressionSessionWriter) WriteJSONWait(msg tunnelproto.Message) error {
+	return w.WriteJSON(msg)
+}
 func (*blockedRegressionSessionWriter) WriteBinaryFrame(byte, string, int, []byte) error { return nil }
 func (*blockedRegressionSessionWriter) Close()                                           {}
 

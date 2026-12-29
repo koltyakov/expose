@@ -1049,6 +1049,10 @@ func (w *testSessionWriter) WriteJSONAsync(msg tunnelproto.Message) error {
 	return w.WriteJSON(msg)
 }
 
+func (w *testSessionWriter) WriteJSONWait(msg tunnelproto.Message) error {
+	return w.WriteJSON(msg)
+}
+
 func (w *testSessionWriter) WriteBinaryFrame(byte, string, int, []byte) error {
 	return nil
 }
@@ -1079,6 +1083,10 @@ func (w *blockingWorkerSignalWriter) WriteJSON(msg tunnelproto.Message) error {
 }
 
 func (w *blockingWorkerSignalWriter) WriteJSONAsync(msg tunnelproto.Message) error {
+	return w.WriteJSON(msg)
+}
+
+func (w *blockingWorkerSignalWriter) WriteJSONWait(msg tunnelproto.Message) error {
 	return w.WriteJSON(msg)
 }
 

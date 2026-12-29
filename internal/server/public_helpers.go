@@ -241,7 +241,7 @@ func (s *Server) proxyPublicHTTP(w http.ResponseWriter, r *http.Request, route d
 		pending.discardBody()
 	}()
 
-	streamed, err := s.sendRequestHead(reqID, r, requestHeaders, sess.writeJSON)
+	streamed, err := s.sendRequestHead(reqID, r, requestHeaders, s.responseWindow(sess), sess.writeJSON)
 	if err != nil {
 		s.abortPendingRequest(sess, reqID)
 		s.writeUploadFailure(w, r, err)
@@ -310,6 +310,11 @@ func (s *Server) proxyPublicHTTP(w http.ResponseWriter, r *http.Request, route d
 		// Send headers now: a stream such as server-sent events may not
 		// produce its first chunk for a while.
 		flushResponse(w)
+		if resp.FlowControl {
+			pending.ack = func(chunks int, size int64, keptUp bool) {
+				sess.acknowledgeResponse(reqID, chunks, s.responseConsumed(sess, size, keptUp))
+			}
+		}
 		if !s.writeStreamedResponseBody(w, r, pending, s.cfg.RequestTimeout) {
 			s.abortPendingRequest(sess, reqID)
 			if r.Context().Err() == nil {

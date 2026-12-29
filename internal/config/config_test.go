@@ -137,7 +137,7 @@ func TestQueuedResponseByteLimitConfig(t *testing.T) {
 		t.Setenv(name, "")
 	}
 	cfg, err := ParseServerFlags([]string{"--domain=example.com"})
-	if err != nil || cfg.MaxQueuedResponseBytes != 128<<20 || cfg.MaxQueuedResponseBytesPerTunnel != 16<<20 {
+	if err != nil || cfg.MaxQueuedResponseBytes != 128<<20 || cfg.MaxQueuedResponseBytesPerTunnel != 32<<20 {
 		t.Fatalf("default response budgets: %+v, %v", cfg, err)
 	}
 	t.Setenv("EXPOSE_MAX_QUEUED_RESPONSE_BYTES", "4096")

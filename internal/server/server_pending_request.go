@@ -15,6 +15,9 @@ type pendingRequest struct {
 	aborted       atomic.Bool
 	sessionBudget *byteBudget
 	globalBudget  *byteBudget
+	// ack reports chunks the visitor received to a client that accepted flow
+	// control, and is nil otherwise. Only the public handler uses it.
+	ack func(chunks int, size int64, keptUp bool)
 
 	bodyMu    sync.Mutex
 	bodyReady chan struct{}
@@ -189,6 +192,13 @@ func (p *pendingRequest) releaseBodyChunk(chunk []byte) {
 	p.sessionBudget.release(n)
 	p.globalBudget.release(n)
 	tunnelproto.ReleaseBodyChunk(chunk)
+}
+
+// acknowledge reports chunks that together reserved size bytes.
+func (p *pendingRequest) acknowledge(chunks int, size int64) {
+	if p.ack != nil && chunks > 0 {
+		p.ack(chunks, size, !p.hasQueuedBody())
+	}
 }
 
 func (p *pendingRequest) discardBody() {

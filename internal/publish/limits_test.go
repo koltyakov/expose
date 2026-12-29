@@ -8,11 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/koltyakov/expose/internal/domain"
 )
@@ -58,42 +58,61 @@ func TestExtractLargeEntryUsesConfiguredLimit(t *testing.T) {
 	}
 }
 
-func TestIncrementalManifestSizeLimit(t *testing.T) {
-	files := []domain.PublishedFile{manifestFile("index.html", "")}
-	metadata, err := json.Marshal(files)
+func TestIncrementalManifestPadding(t *testing.T) {
+	file := manifestFile("index.html", "x")
+	metadata, err := json.Marshal(file)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, size := range []int64{MaxManifestBytes + 1, 1 << 40} {
-		t.Run(fmt.Sprintf("declared-size-%d", size), func(t *testing.T) {
-			// Only send the header. Reject it before attempting to read or
-			// allocate the declared body, even with an unlimited content budget.
-			data := manifestLimitArchive(t, size, nil)
-			_, err := ExtractDeltaWithLimit(bytes.NewReader(data), t.TempDir(), math.MaxInt64)
-			if !errors.Is(err, ErrManifestTooLarge) {
-				t.Fatalf("oversized manifest header: %v", err)
-			}
-		})
+	// Padding inside a record and after the array must not grow the JSON
+	// decoder's buffer, even with tiny site limits and a very large tar entry.
+	padding := strings.Repeat(" \n\t\r", 1<<20)
+	body := padding + "[{" + padding + string(metadata[1:]) + "]" + padding
+	limits := Limits{MaxFiles: 1, MaxBytes: 1}
+	src := &manifestReadSizes{Reader: strings.NewReader(body)}
+	if _, err := decodeManifest(src, limits, true); err != nil || src.largest > 64<<10 {
+		t.Fatalf("padded manifest: largest read %d, %v", src.largest, err)
 	}
-	for _, extra := range []int64{0, 1} {
-		t.Run(fmt.Sprintf("compressed-body-extra-%d", extra), func(t *testing.T) {
-			size := MaxManifestBytes + extra
-			body := append(bytes.Clone(metadata), bytes.Repeat([]byte(" "), int(size)-len(metadata))...)
-			data := manifestLimitArchive(t, size, body)
-			dest := t.TempDir()
-			got, err := ExtractDeltaWithLimit(bytes.NewReader(data), dest, 1)
-			if extra == 0 {
-				if err != nil || len(got) != 1 || got[0] != files[0] {
-					t.Fatalf("manifest at limit: %+v, %v", got, err)
-				}
-			} else if !errors.Is(err, ErrManifestTooLarge) {
-				t.Fatalf("compressed oversized manifest: %v", err)
-			}
-			entries, err := os.ReadDir(dest)
-			if err != nil || len(entries) != 0 {
-				t.Fatalf("manifest was written to disk: %v, %v", entries, err)
-			}
-		})
+	data := manifestLimitArchive(t, int64(len(body)), []byte(body))
+	dest := t.TempDir()
+	got, err := limits.ExtractArchive(bytes.NewReader(data), dest, true)
+	if err != nil || len(got) != 1 || got[0] != file {
+		t.Fatalf("manifest with padding: %+v, %v", got, err)
+	}
+	if entries, err := os.ReadDir(dest); err != nil || len(entries) != 0 {
+		t.Fatalf("manifest was written to disk: %v, %v", entries, err)
+	}
+	data = manifestLimitArchive(t, 1<<40, nil)
+	if _, err := limits.ExtractArchive(bytes.NewReader(data), dest, true); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated manifest with a huge declared size: %v", err)
+	}
+}
+
+type manifestReadSizes struct {
+	io.Reader
+	largest int
+}
+
+func (r *manifestReadSizes) Read(p []byte) (int, error) {
+	r.largest = max(r.largest, len(p))
+	return r.Reader.Read(p)
+}
+
+func TestManifestReaderRejectsJunkAndPreservesStrings(t *testing.T) {
+	file := manifestFile(`with  spaces "and quotes"`, "x")
+	data, err := json.Marshal([]domain.PublishedFile{file})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadFileListing(iotest.OneByteReader(bytes.NewReader(data)))
+	if err != nil || len(got) != 1 || got[0] != file {
+		t.Fatalf("quoted file: %+v, %v", got, err)
+	}
+	for _, prefix := range []string{`[{"path":"`, `[{"junk":"`, `[] "`} {
+		src := strings.NewReader(prefix + strings.Repeat("x", 2<<20))
+		if _, err := ReadFileListing(src); err == nil || src.Len() < 1<<20 {
+			t.Fatalf("read through junk after %s: remaining %d, %v", prefix, src.Len(), err)
+		}
 	}
 }
 
@@ -106,6 +125,7 @@ func TestIncrementalManifestRejectsTruncationAndTrailingJSON(t *testing.T) {
 		"truncated-array": []byte(`[{"path":"index.html"`),
 		"second-value":    append(bytes.Clone(valid), []byte(` []`)...),
 		"trailing-junk":   append(bytes.Clone(valid), []byte(` x`)...),
+		"split-number":    bytes.Replace(valid, []byte(`"size":0`), []byte(`"size":1 2`), 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			data := manifestLimitArchive(t, int64(len(body)), body)
@@ -120,44 +140,28 @@ func TestIncrementalManifestRejectsTruncationAndTrailingJSON(t *testing.T) {
 	}
 }
 
-func TestManifestEntryLimit(t *testing.T) {
-	files := make([]domain.PublishedFile, MaxArchiveEntries+1)
+func TestLargeManifestUnlimitedByDefault(t *testing.T) {
+	files := make([]domain.PublishedFile, 20_001)
 	files[0] = manifestFile("index.html", "")
+	prefix := strings.Repeat(strings.Repeat("x", 175)+"/", 2)
 	for i := 1; i < len(files); i++ {
-		files[i] = manifestFile(fmt.Sprintf("file-%05d.txt", i), "")
+		files[i] = manifestFile(fmt.Sprintf("%sfile-%05d.txt", prefix, i), "")
 	}
-	for _, count := range []int{MaxArchiveEntries, MaxArchiveEntries + 1} {
-		t.Run(fmt.Sprintf("entries-%d", count), func(t *testing.T) {
-			manifest := files[:count]
-			data := hostileDelta(t, manifest, nil, nil)
-			// No changed files: the target count includes unchanged files,
-			// and zero-byte files must not bypass this separate quota.
-			got, extractErr := ExtractDeltaWithLimit(bytes.NewReader(data), t.TempDir(), 1)
-			_, localErr := DiffFiles(manifest, nil)
-			_, remoteErr := DiffFiles(files[:1], manifest)
-			validateErr := validateManifest(manifest, 1, true)
-			for name, err := range map[string]error{
-				"extract": extractErr, "validate": validateErr,
-				"local preflight": localErr, "remote preflight": remoteErr,
-			} {
-				if count == MaxArchiveEntries && err != nil {
-					t.Errorf("%s rejected limit: %v", name, err)
-				}
-				if count > MaxArchiveEntries && !errors.Is(err, ErrTooManyEntries) {
-					t.Errorf("%s accepted excess entries: %v", name, err)
-				}
-			}
-			if count == MaxArchiveEntries && len(got) != count {
-				t.Fatalf("manifest at limit: got %d entries", len(got))
-			}
-		})
+	// Over 8 MiB of real file records, without creating thousands of files.
+	got, err := ExtractDeltaWithLimit(bytes.NewReader(hostileDelta(t, files, nil, nil)), t.TempDir(), 0)
+	if err != nil || len(got) != len(files) {
+		t.Fatalf("unlimited delta: %d entries, %v", len(got), err)
 	}
-	if err := CompleteDelta("", t.TempDir(), files, 1); !errors.Is(err, ErrTooManyEntries) {
+	if diff, err := DiffFiles(files, got); err != nil || diff.Unchanged != len(files) {
+		t.Fatalf("large local/remote comparison: %d unchanged, %v", diff.Unchanged, err)
+	}
+	if err := (Limits{MaxFiles: len(files) - 1}).CompleteDeltaWithBase("", t.TempDir(), got, nil); !errors.Is(err, ErrTooManyEntries) {
 		t.Fatalf("delta completion accepted excess target entries: %v", err)
 	}
 }
 
 func TestExtractArchiveEntryLimit(t *testing.T) {
+	const limit = 3
 	for _, directories := range []bool{false, true} {
 		t.Run(fmt.Sprintf("directories-%t", directories), func(t *testing.T) {
 			var archive bytes.Buffer
@@ -167,7 +171,7 @@ func TestExtractArchiveEntryLimit(t *testing.T) {
 				t.Fatal(err)
 			}
 			var last string
-			for i := 1; i <= MaxArchiveEntries; i++ {
+			for i := 1; i <= limit; i++ {
 				last = fmt.Sprintf("entry-%05d", i)
 				header := &tar.Header{Name: last, Typeflag: tar.TypeReg}
 				if directories {
@@ -185,35 +189,57 @@ func TestExtractArchiveEntryLimit(t *testing.T) {
 				t.Fatal(err)
 			}
 			dest := t.TempDir()
-			err := ExtractWithLimit(&archive, dest, 1)
+			_, err := (Limits{MaxFiles: limit}).ExtractArchive(&archive, dest, false)
 			if !errors.Is(err, ErrTooManyEntries) {
 				t.Fatalf("zero-byte entries bypassed quota: %v", err)
 			}
 			entries, err := os.ReadDir(dest)
-			if err != nil || len(entries) != MaxArchiveEntries {
+			if err != nil || len(entries) != limit {
 				t.Fatalf("wrong number extracted before rejection: %d, %v", len(entries), err)
 			}
 			if _, err := os.Stat(filepath.Join(dest, last)); !os.IsNotExist(err) {
 				t.Fatalf("over-limit entry created: %v", err)
 			}
-			if !directories {
-				// Full-upload client preflight must enforce the same file cap.
-				writeFile(t, dest, last, "")
-				if err := Archive(dest, io.Discard); !errors.Is(err, ErrTooManyEntries) {
-					t.Fatalf("archive preflight accepted excess files: %v", err)
-				}
+		})
+	}
+}
+
+func TestExtractRejectsOverlongTarNames(t *testing.T) {
+	for _, format := range []tar.Format{tar.FormatPAX, tar.FormatGNU} {
+		t.Run(format.String(), func(t *testing.T) {
+			var archive bytes.Buffer
+			gz := gzip.NewWriter(&archive)
+			tw := tar.NewWriter(gz)
+			name := strings.Repeat("x", maxPathBytes()+1)
+			if err := tw.WriteHeader(&tar.Header{Name: name, Format: format, Typeflag: tar.TypeReg}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := gz.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := Extract(&archive, t.TempDir()); err == nil || err.Error() != "publish path too long" {
+				t.Fatalf("unexpected long-name error: %v", err)
 			}
 		})
 	}
 }
 
-func TestIncrementalManifestStopsDecodingAtEntryLimit(t *testing.T) {
-	// The final entry is deliberately malformed. Enforce the count before
-	// decoding it, instead of allocating an arbitrarily large target slice.
-	body := []byte("[" + strings.Repeat("{},", MaxArchiveEntries) + `{"path":`)
+func TestIncrementalManifestStopsDecodingAtLimit(t *testing.T) {
+	first, err := json.Marshal(manifestFile("index.html", "hi"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Neither check should reach the deliberately malformed second record.
+	body := []byte("[" + string(first) + `,{"path":`)
 	data := manifestLimitArchive(t, int64(len(body)), body)
-	if _, err := ExtractDeltaWithLimit(bytes.NewReader(data), t.TempDir(), 1); !errors.Is(err, ErrTooManyEntries) {
+	if _, err := (Limits{MaxFiles: 1}).ExtractArchive(bytes.NewReader(data), t.TempDir(), true); !errors.Is(err, ErrTooManyEntries) {
 		t.Fatalf("manifest decoder did not stop at entry limit: %v", err)
+	}
+	if _, err := ExtractDeltaWithLimit(bytes.NewReader(data), t.TempDir(), 1); !errors.Is(err, ErrSiteTooLarge) {
+		t.Fatalf("manifest decoder did not stop at byte limit: %v", err)
 	}
 }
 

@@ -62,6 +62,7 @@ type ServerConfig struct {
 	DBPath                          string
 	PublishDir                      string
 	PublishMaxBytes                 int64
+	PublishMaxFiles                 int
 	DBMaxOpenConns                  int
 	DBMaxIdleConns                  int
 	BaseDomain                      string
@@ -89,12 +90,18 @@ type ServerConfig struct {
 	MaxPendingPerTunnel             int
 	MaxQueuedResponseBytes          int64
 	MaxQueuedResponseBytesPerTunnel int64
-	PublicRateLimitRPS              int
-	PublicRateLimitBurst            int
-	ACMEIssueRatePerHour            int
-	TrustedProxyCIDRs               []string
-	RouteCacheTTL                   time.Duration
-	WAFCounterRetention             time.Duration
+	// Optional limits for tunneled transfers, for operators who serve other
+	// people. Zero, the default, means unlimited.
+	MaxRequestBytes      int64         // one request body
+	MaxResponseBytes     int64         // one response body
+	MaxStreamDuration    time.Duration // one request with its response, or one WebSocket
+	StreamIdleTimeout    time.Duration // a pause in both directions once a response body started
+	PublicRateLimitRPS   int
+	PublicRateLimitBurst int
+	ACMEIssueRatePerHour int
+	TrustedProxyCIDRs    []string
+	RouteCacheTTL        time.Duration
+	WAFCounterRetention  time.Duration
 
 	// Publishing transfer bounds are separate from ordinary request deadlines.
 	PublishUploadIdleTimeout          time.Duration
@@ -125,8 +132,10 @@ const defaultServerHTTPSListen = ":10443"
 const defaultServerHTTPChallengeListen = ":10080"
 const defaultServerDBPath = "./expose.db"
 
-// DefaultPublishMaxBytes limits each site's total extracted file size.
-const DefaultPublishMaxBytes int64 = 10 << 20
+// Per-site content limits. Zero means unlimited. The server keeps the file list
+// of a site in memory, so only the file count has a limit by default.
+const DefaultPublishMaxBytes int64 = 0
+const DefaultPublishMaxFiles = 20_000
 
 // Publishing bounds are independent of ordinary request deadlines.
 const DefaultPublishUploadIdleTimeout = 30 * time.Second
@@ -279,6 +288,7 @@ func ParseServerFlags(args []string) (ServerConfig, error) {
 		DBPath:                          EnvOrDefault("EXPOSE_DB_PATH", defaultServerDBPath),
 		PublishDir:                      EnvOrDefault("EXPOSE_PUBLISH_DIR", ""),
 		PublishMaxBytes:                 envInt64("EXPOSE_PUBLISH_MAX_BYTES", DefaultPublishMaxBytes, &envErrs),
+		PublishMaxFiles:                 envInt("EXPOSE_PUBLISH_MAX_FILES", DefaultPublishMaxFiles, &envErrs),
 		DBMaxOpenConns:                  envInt("EXPOSE_DB_MAX_OPEN_CONNS", 10, &envErrs),
 		DBMaxIdleConns:                  envInt("EXPOSE_DB_MAX_IDLE_CONNS", 10, &envErrs),
 		BaseDomain:                      EnvOrDefault("EXPOSE_DOMAIN", ""),
@@ -307,6 +317,10 @@ func ParseServerFlags(args []string) (ServerConfig, error) {
 		MaxPendingPerTunnel:             envInt("EXPOSE_MAX_PENDING_PER_TUNNEL", 128, &envErrs),
 		MaxQueuedResponseBytes:          envInt64("EXPOSE_MAX_QUEUED_RESPONSE_BYTES", DefaultMaxQueuedResponseBytes, &envErrs),
 		MaxQueuedResponseBytesPerTunnel: envInt64("EXPOSE_MAX_QUEUED_RESPONSE_BYTES_PER_TUNNEL", DefaultMaxQueuedResponseBytesPerTunnel, &envErrs),
+		MaxRequestBytes:                 envInt64("EXPOSE_MAX_REQUEST_BYTES", 0, &envErrs),
+		MaxResponseBytes:                envInt64("EXPOSE_MAX_RESPONSE_BYTES", 0, &envErrs),
+		MaxStreamDuration:               envDuration("EXPOSE_MAX_STREAM_DURATION", 0, &envErrs),
+		StreamIdleTimeout:               envDuration("EXPOSE_STREAM_IDLE_TIMEOUT", 0, &envErrs),
 		PublicRateLimitRPS:              envInt("EXPOSE_PUBLIC_RATE_LIMIT_RPS", 0, &envErrs),
 		PublicRateLimitBurst:            envInt("EXPOSE_PUBLIC_RATE_LIMIT_BURST", 0, &envErrs),
 		ACMEIssueRatePerHour:            envInt("EXPOSE_ACME_ISSUE_RATE_PER_HOUR", 10, &envErrs),
@@ -332,13 +346,18 @@ func ParseServerFlags(args []string) (ServerConfig, error) {
 	fs.StringVar(&cfg.PprofListen, "pprof-listen", cfg.PprofListen, "Optional pprof listen address (e.g. 127.0.0.1:6060)")
 	fs.StringVar(&cfg.DBPath, "db", cfg.DBPath, "SQLite database path")
 	fs.StringVar(&cfg.PublishDir, "publish-dir", cfg.PublishDir, "Published site storage directory (default: <db path>.sites)")
-	fs.Int64Var(&cfg.PublishMaxBytes, "publish-max-bytes", cfg.PublishMaxBytes, "Maximum total extracted bytes per published site")
+	fs.Int64Var(&cfg.PublishMaxBytes, "publish-max-bytes", cfg.PublishMaxBytes, "Maximum total extracted bytes per published site (0 = unlimited)")
+	fs.IntVar(&cfg.PublishMaxFiles, "publish-max-files", cfg.PublishMaxFiles, "Maximum files per published site, including explicit archive directories (0 = unlimited)")
 	fs.DurationVar(&cfg.PublishUploadIdleTimeout, "publish-upload-idle-timeout", cfg.PublishUploadIdleTimeout, "Maximum wait for progress while reading a site upload")
 	fs.IntVar(&cfg.PublishMaxConcurrentUploads, "publish-max-concurrent-uploads", cfg.PublishMaxConcurrentUploads, "Maximum active site uploads across all API keys")
 	fs.IntVar(&cfg.PublishMaxConcurrentUploadsPerKey, "publish-max-concurrent-uploads-per-key", cfg.PublishMaxConcurrentUploadsPerKey, "Maximum active site uploads per API key")
 	fs.Int64Var(&cfg.MaxQueuedResponseBytes, "max-queued-response-bytes", cfg.MaxQueuedResponseBytes, "Maximum retained streamed HTTP response queue bytes across multiplexed tunnels")
 	fs.Int64Var(&cfg.MaxQueuedResponseBytesPerTunnel, "max-queued-response-bytes-per-tunnel", cfg.MaxQueuedResponseBytesPerTunnel, "Maximum retained streamed HTTP response queue bytes per multiplexed tunnel")
-	fs.DurationVar(&cfg.RequestTimeout, "request-timeout", cfg.RequestTimeout, "Public request read, tunnel queue/header wait, and upstream inactivity timeout")
+	fs.DurationVar(&cfg.RequestTimeout, "request-timeout", cfg.RequestTimeout, "Public request read, tunnel queue, and response header wait timeout")
+	fs.Int64Var(&cfg.MaxRequestBytes, "max-request-bytes", cfg.MaxRequestBytes, "Maximum body bytes of one tunneled request (0 = unlimited)")
+	fs.Int64Var(&cfg.MaxResponseBytes, "max-response-bytes", cfg.MaxResponseBytes, "Maximum body bytes of one tunneled response (0 = unlimited)")
+	fs.DurationVar(&cfg.MaxStreamDuration, "max-stream-duration", cfg.MaxStreamDuration, "Maximum duration of one tunneled request or WebSocket (0 = unlimited)")
+	fs.DurationVar(&cfg.StreamIdleTimeout, "stream-idle-timeout", cfg.StreamIdleTimeout, "Maximum pause in both directions once a response body started (0 = unlimited)")
 	fs.DurationVar(&cfg.HTTPSWriteTimeout, "https-write-timeout", cfg.HTTPSWriteTimeout, "Public response write inactivity timeout")
 	fs.IntVar(&cfg.DBMaxOpenConns, "db-max-open-conns", cfg.DBMaxOpenConns, "SQLite max open connections")
 	fs.IntVar(&cfg.DBMaxIdleConns, "db-max-idle-conns", cfg.DBMaxIdleConns, "SQLite max idle connections")
@@ -397,8 +416,11 @@ func ParseServerFlags(args []string) (ServerConfig, error) {
 	if cfg.TunnelRetention <= 0 {
 		return cfg, errors.New("tunnel retention must be > 0")
 	}
-	if cfg.PublishMaxBytes <= 0 {
-		return cfg, errors.New("publish max bytes must be > 0")
+	if cfg.PublishMaxBytes < 0 {
+		return cfg, errors.New("publish max bytes must be >= 0")
+	}
+	if cfg.PublishMaxFiles < 0 {
+		return cfg, errors.New("publish max files must be >= 0")
 	}
 	if cfg.PublishUploadIdleTimeout <= 0 {
 		return cfg, errors.New("publish upload idle timeout must be > 0")
@@ -423,6 +445,12 @@ func ParseServerFlags(args []string) (ServerConfig, error) {
 	}
 	if cfg.RequestTimeout <= 0 || cfg.HTTPSWriteTimeout <= 0 {
 		return cfg, errors.New("request and HTTPS write timeouts must be > 0")
+	}
+	if cfg.MaxRequestBytes < 0 || cfg.MaxResponseBytes < 0 {
+		return cfg, errors.New("max request and response bytes must be >= 0")
+	}
+	if cfg.MaxStreamDuration < 0 || cfg.StreamIdleTimeout < 0 {
+		return cfg, errors.New("max stream duration and stream idle timeout must be >= 0")
 	}
 	if cfg.WAFBodyInspectLimit < 0 {
 		return cfg, errors.New("waf body inspect limit must be >= 0")

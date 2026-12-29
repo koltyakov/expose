@@ -59,43 +59,57 @@ func TestForwardActiveResponseOutlivesInactivityTimeout(t *testing.T) {
 	}
 }
 
-func TestForwardUpstreamInactivityCancelsRequest(t *testing.T) {
-	for _, sendHeaders := range []bool{false, true} {
-		name := "headers"
-		if sendHeaders {
-			name = "body"
+func TestForwardMissingHeadersTimeOut(t *testing.T) {
+	t.Parallel()
+	upstream := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+	base, _ := url.Parse(upstream.URL)
+	c := New(config.ClientConfig{}, nil)
+	defer c.fwdClient.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	status := 0
+	started := time.Now()
+	c.forwardAndSend(ctx, base, &tunnelproto.HTTPRequest{ID: "idle", Method: http.MethodGet, Path: "/", TimeoutMs: 100}, nil, func(msg tunnelproto.Message) error {
+		if msg.Response != nil {
+			status = msg.Response.Status
 		}
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if sendHeaders {
-					w.Header().Set("Content-Type", "text/event-stream")
-					w.(http.Flusher).Flush()
-				}
-				<-r.Context().Done()
-			}))
-			defer upstream.Close()
-			base, _ := url.Parse(upstream.URL)
-			c := New(config.ClientConfig{}, nil)
-			defer c.fwdClient.CloseIdleConnections()
-			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-			defer cancel()
-			failed := false
-			started := time.Now()
-			c.forwardAndSend(ctx, base, &tunnelproto.HTTPRequest{ID: "idle", Method: http.MethodGet, Path: "/", TimeoutMs: 100}, nil, func(msg tunnelproto.Message) error {
-				// Headers never arrived: a timeout, reported as 504.
-				if msg.Response != nil && msg.Response.Status == http.StatusGatewayTimeout {
-					failed = true
-				}
-				if msg.Kind == tunnelproto.KindRespBodyEnd && msg.BodyChunk.Error != "" {
-					failed = true
-				}
-				return nil
-			}, nil)
-			if !failed || time.Since(started) > 2*time.Second {
-				t.Fatal("upstream inactivity did not terminate promptly as a failed response")
-			}
-		})
+		return nil
+	}, nil)
+	if status != http.StatusGatewayTimeout || time.Since(started) > 2*time.Second {
+		t.Fatalf("status %d after %s", status, time.Since(started))
+	}
+}
+
+// An event stream may be quiet for as long as it likes. Only the server, where
+// an operator can configure a limit, ends it.
+func TestForwardQuietResponseOutlivesHeaderTimeout(t *testing.T) {
+	t.Parallel()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(400 * time.Millisecond):
+			_, _ = io.WriteString(w, "data: late\n\n")
+		}
+	}))
+	defer upstream.Close()
+	base, _ := url.Parse(upstream.URL)
+	c := New(config.ClientConfig{}, nil)
+	defer c.fwdClient.CloseIdleConnections()
+	var body strings.Builder
+	ended := false
+	c.forwardAndSend(t.Context(), base, &tunnelproto.HTTPRequest{ID: "quiet", Method: http.MethodGet, Path: "/", TimeoutMs: 100}, nil, func(msg tunnelproto.Message) error {
+		if msg.Kind == tunnelproto.KindRespBodyEnd {
+			ended = msg.BodyChunk.Error == ""
+		}
+		return nil
+	}, func(_ string, data []byte) error { _, _ = body.Write(data); return nil })
+	if !ended || body.String() != "data: late\n\n" {
+		t.Fatalf("quiet stream cut off: clean_end=%t body=%q", ended, body.String())
 	}
 }
 
@@ -128,7 +142,7 @@ func TestForwardActiveUploadOutlivesInactivityTimeout(t *testing.T) {
 		}
 	}()
 	status := 0
-	c.forwardAndSend(ctx, base, &tunnelproto.HTTPRequest{ID: "upload", Method: http.MethodPost, Path: "/", Streamed: true, TimeoutMs: 200}, body, func(msg tunnelproto.Message) error {
+	c.forwardAndSend(ctx, base, &tunnelproto.HTTPRequest{ID: "upload", Method: http.MethodPost, Path: "/", Streamed: true, TimeoutMs: 200}, &requestBody{chunks: body}, func(msg tunnelproto.Message) error {
 		if msg.Response != nil {
 			status = msg.Response.Status
 		}
@@ -152,69 +166,34 @@ func TestUpstreamIdleTimeoutFallbacks(t *testing.T) {
 	}
 }
 
-func TestRequestActivityReusesTimerWithoutCancelingPausedReads(t *testing.T) {
+func TestRequestActivityFollowsLatestTouch(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	activity := newRequestActivity(time.Hour, cancel)
-	defer activity.stop()
-	timer := activity.timer
-	activity.finishHeaders()
-	activity.mu.Lock()
-	activity.deadline = time.Now().Add(-time.Second)
-	activity.mu.Unlock()
-	activity.expire() // A callback already queued when the header timer stopped.
-	if ctx.Err() != nil {
-		t.Fatal("paused timer canceled the request")
+	a := newRequestActivity(time.Hour, cancel)
+	defer a.stop()
+	a.expire() // a callback that raced with touch must honor the new deadline
+	if ctx.Err() != nil || a.timedOut() {
+		t.Fatal("stale callback canceled an active upload")
 	}
-	activity.beginRead()
-	deadline := activity.deadline
-	activity.touch() // A duplex upload must not extend the response read deadline.
-	if activity.deadline != deadline || activity.timer != timer {
-		t.Fatal("response read changed timer ownership or accepted upload activity")
-	}
-	activity.expire() // An older callback must honor the newly armed deadline.
-	if ctx.Err() != nil {
-		t.Fatal("stale callback canceled a fresh read")
-	}
-	activity.endRead()
-	activity.beginRead()
-	activity.mu.Lock()
-	activity.deadline = time.Now().Add(-time.Second)
-	activity.mu.Unlock()
-	activity.expire()
-	if ctx.Err() == nil {
-		t.Fatal("expired active read did not cancel the request")
+	a.mu.Lock()
+	a.deadline = time.Now().Add(-time.Second)
+	a.mu.Unlock()
+	a.expire()
+	if ctx.Err() == nil || !a.timedOut() {
+		t.Fatal("expired header wait did not cancel the request")
 	}
 }
 
-func TestRequestActivityLazyReadDeadline(t *testing.T) {
-	t.Parallel()
+func TestRequestActivityEndsWithHeaders(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	a := newRequestActivity(40*time.Millisecond, cancel)
-	defer a.stop()
-	a.finishHeaders()
-	timer := a.timer
-	for range 1000 {
-		a.beginRead()
-		a.endRead()
-	}
-	if a.timer != timer {
-		t.Fatal("reads replaced the timer")
-	}
-	// Idle between reads is not bounded.
-	time.Sleep(100 * time.Millisecond)
-	if ctx.Err() != nil {
-		t.Fatal("idle time between reads cancelled the request")
-	}
-	// A read that stalls past the timeout is.
-	a.beginRead()
-	select {
-	case <-ctx.Done():
-	case <-time.After(2 * time.Second):
-		t.Fatal("stalled read was not cancelled")
-	}
-	if !a.timedOut() {
-		t.Fatal("timeout not reported")
+	a := newRequestActivity(time.Hour, cancel)
+	a.stop()
+	a.mu.Lock()
+	a.deadline = time.Now().Add(-time.Second)
+	a.mu.Unlock()
+	a.expire() // already queued when the headers arrived
+	if ctx.Err() != nil || a.timedOut() {
+		t.Fatal("the header timeout canceled a response in progress")
 	}
 }

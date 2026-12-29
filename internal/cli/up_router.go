@@ -18,13 +18,12 @@ import (
 )
 
 const (
-	upRouterShutdownTimeout        = 5 * time.Second
-	upRouterReadHeaderTimeout      = 10 * time.Second
-	upRouterProxyBufferSize        = 32 * 1024
-	upRouterProxyIdleConnTimeout   = 90 * time.Second
-	upRouterProxyResponseHeaderTTL = 2 * time.Minute
-	upRoutePublicPathHeader        = "X-Expose-Public-Path"
-	upRouteMountPrefixHeader       = "X-Expose-Mount-Prefix"
+	upRouterShutdownTimeout      = 5 * time.Second
+	upRouterReadHeaderTimeout    = 10 * time.Second
+	upRouterProxyBufferSize      = 32 * 1024
+	upRouterProxyIdleConnTimeout = 90 * time.Second
+	upRoutePublicPathHeader      = "X-Expose-Public-Path"
+	upRouteMountPrefixHeader     = "X-Expose-Mount-Prefix"
 )
 
 type upLocalRoute struct {
@@ -201,7 +200,10 @@ func newUpRouterTransport(routeCount int) *http.Transport {
 	tr.MaxIdleConnsPerHost = maxPerHost
 	tr.MaxConnsPerHost = maxPerHost
 	tr.IdleConnTimeout = upRouterProxyIdleConnTimeout
-	tr.ResponseHeaderTimeout = upRouterProxyResponseHeaderTTL
+	// The tunnel client in front of this router bounds header waits by the
+	// server's request timeout. A fixed timeout here would silently cap it.
+	tr.ResponseHeaderTimeout = 0
+	netutil.BoundLocalWriteBuffer(tr)
 	return tr
 }
 

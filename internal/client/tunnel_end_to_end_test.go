@@ -46,6 +46,11 @@ func newEndToEndTunnel(t testing.TB, transport string, upstreamHandler http.Hand
 
 func newEndToEndProtectedTunnel(t testing.TB, transport string, upstreamHandler http.Handler, timeout time.Duration, protectMode string) *endToEndTunnel {
 	t.Helper()
+	return newEndToEndConfiguredTunnel(t, transport, upstreamHandler, timeout, protectMode, func(*config.ServerConfig) {})
+}
+
+func newEndToEndConfiguredTunnel(t testing.TB, transport string, upstreamHandler http.Handler, timeout time.Duration, protectMode string, configure func(*config.ServerConfig)) *endToEndTunnel {
+	t.Helper()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/ready" {
 			_, _ = io.WriteString(w, "ready")
@@ -68,7 +73,9 @@ func newEndToEndProtectedTunnel(t testing.TB, transport string, upstreamHandler 
 	writeEndToEndCert(t, dir)
 	addr := endToEndListenAddress(t)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv := server.New(endToEndServerConfig(addr, dir, timeout), store, logger, "test")
+	serverConfig := endToEndServerConfig(addr, dir, timeout)
+	configure(&serverConfig)
+	srv := server.New(serverConfig, store, logger, "test")
 	serverCtx, stopServer := context.WithCancel(context.Background())
 	serverDone := make(chan error, 1)
 	go func() { serverDone <- srv.Run(serverCtx) }()
@@ -119,7 +126,7 @@ func newEndToEndProtectedTunnel(t testing.TB, transport string, upstreamHandler 
 	if transport == "ws" {
 		dialURL, token := splitConnectToken(reg.WSURL, reg)
 		dialer := websocket.Dialer{TLSClientConfig: tlsConfig.Clone(), HandshakeTimeout: 5 * time.Second, ReadBufferSize: tunnelWSBufferSize, WriteBufferSize: tunnelWSWriteBufferSize, WriteBufferPool: wsWriteBufferPool}
-		conn, _, err := dialer.DialContext(t.Context(), dialURL, connectAuthHeader(token))
+		conn, _, err := dialer.DialContext(t.Context(), dialURL, sharedConnectHeader(token))
 		if err != nil {
 			t.Fatal(err)
 		}

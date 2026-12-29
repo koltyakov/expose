@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	_ "embed"
 	"encoding/base64"
+	"errors"
 	"html/template"
 	"mime"
 	"net/http"
@@ -325,10 +326,19 @@ func (s *Server) publicAccessCookieSignature(route domain.TunnelRoute, expectedU
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
+// rejectAccessForm answers a login form that could not be read.
+func (s *Server) rejectAccessForm(w http.ResponseWriter, r *http.Request, err error) {
+	if limit, ok := errors.AsType[*limitError](err); ok {
+		s.rejectByLimit(w, r, limit) // too slow for the time limit of the request
+		return
+	}
+	http.Error(w, "invalid access form submission", http.StatusBadRequest)
+}
+
 func (s *Server) handlePublicAccessLogin(w http.ResponseWriter, r *http.Request, route domain.TunnelRoute, expectedUser string) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxPublicAccessFormBytes)
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid access form submission", http.StatusBadRequest)
+		s.rejectAccessForm(w, r, err)
 		return
 	}
 

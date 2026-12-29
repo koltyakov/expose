@@ -96,3 +96,9 @@ go test -race ./internal/server -run '^TestPublicHTTPStreamsBeyondFormerBodyLimi
 ```
 
 These tests send 16 MiB bodies over WebSocket and both HTTP/3 multi-stream codecs, with known and unknown content lengths. They verify checksums, bounded body chunks, and delivery of the first chunk before the producer generates the remaining body. Registration and static-site publication limit tests remain part of the full suite.
+
+```bash
+go test ./internal/client -run '^TestTunnelEndToEnd(SlowUpload|SteadySlowUpload|UploadIsNotIdle|SizeLimits|DurationLimit|QuietStream|UnreadUpload)'
+```
+
+These start a real server and client for each transport. They cover uploads that the application reads slowly, each [transfer limit](server-configuration.md#transfer-limits), and event streams that stay quiet beyond the request timeout.

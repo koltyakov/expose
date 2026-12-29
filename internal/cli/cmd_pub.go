@@ -156,9 +156,11 @@ func pubCommand(ctx context.Context, args []string) error {
 		return fmt.Errorf("API key is required; run expose login")
 	}
 	endpoint := strings.TrimRight(server, "/") + serviceapi.Sites
-	client := &http.Client{Timeout: 5 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	if action == "connect" {
 		client.Timeout = 10 * time.Second
+	} else if action == "delete" {
+		client.Timeout = 5 * time.Minute
 	}
 	siteTarget := name
 	if (action == "delete" || action == "connect") && sourceID != "" {
@@ -237,9 +239,8 @@ func pubCommand(ctx context.Context, args []string) error {
 		fmt.Printf("Unpublished %s. Files deleted and hostname released.\n", name)
 		return nil
 	}
-	var sites []domain.PublishedSite
-	decoder := json.NewDecoder(io.LimitReader(resp.Body, 8<<20))
-	if err := decoder.Decode(&sites); err != nil {
+	sites, err := readPublishedSites(resp.Body)
+	if err != nil {
 		return err
 	}
 	if jsonOutput {
@@ -256,6 +257,33 @@ func pubCommand(ctx context.Context, args []string) error {
 		fmt.Printf("%s  %s  %s\n", publishedSiteLabel(site.Hostname, server), publishedSiteURL(site), expiry)
 	}
 	return nil
+}
+
+// readPublishedSites bounds the decoder's buffer for a single site's metadata
+// while allowing any number of sites in the account listing.
+func readPublishedSites(src io.Reader) ([]domain.PublishedSite, error) {
+	input := &io.LimitedReader{R: src, N: 8 << 20}
+	decoder := json.NewDecoder(input)
+	token, err := decoder.Token()
+	if err != nil || token == nil { // Older servers may return null for an empty list.
+		return nil, err
+	}
+	if token != json.Delim('[') {
+		return nil, fmt.Errorf("invalid published site list")
+	}
+	sites := []domain.PublishedSite{}
+	start := decoder.InputOffset()
+	for decoder.More() {
+		var site domain.PublishedSite
+		if err := decoder.Decode(&site); err != nil {
+			return nil, err
+		}
+		input.N += decoder.InputOffset() - start
+		start = decoder.InputOffset()
+		sites = append(sites, site)
+	}
+	_, err = decoder.Token()
+	return sites, err
 }
 
 // publishedFolderID associates a publication with its source without uploading
@@ -291,8 +319,8 @@ func publishedFolderSite(ctx context.Context, client *http.Client, endpoint, key
 	if resp.StatusCode != http.StatusOK {
 		return domain.PublishedSite{}, fmt.Errorf("list published sites: server returned %s", resp.Status)
 	}
-	var sites []domain.PublishedSite
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&sites); err != nil {
+	sites, err := readPublishedSites(resp.Body)
+	if err != nil {
 		return domain.PublishedSite{}, err
 	}
 	var match domain.PublishedSite

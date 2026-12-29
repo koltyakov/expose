@@ -83,6 +83,8 @@ See [release signing](release-signing.md) for build configuration and migration.
 
 This works for `expose server`, `expose http`, and `expose static`. It is not supported by `expose up`.
 
+A release can change a default, and auto-update applies it without asking. If other people use your server, read [Upgrading](upgrading.md) before a new release reaches it.
+
 ### In a systemd service
 
 ```ini

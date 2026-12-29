@@ -384,6 +384,7 @@ func (s *Server) httpHandler() http.Handler {
 	if s.cfg.PublicHTTP3 {
 		handler = advertiseHTTP3(handler)
 	}
+	handler = s.durationLimitMiddleware(handler)
 	handler = publicDeadlineMiddleware(handler, s.cfg.RequestTimeout, durationOr(s.cfg.HTTPSWriteTimeout, httpsWriteTimeout))
 	return requestReadDeadlineMiddleware(handler, s.cfg.RequestTimeout)
 }

@@ -89,8 +89,6 @@ func TestRepublishReplacesWholeSite(t *testing.T) {
 	first := upload("source_id="+source+"&ttl=1h", archive(map[string]string{"index.html": "old", "assets/obsolete.js": "obsolete"}), 201)
 	// Failed validation leaves the current content and metadata intact.
 	upload("source_id="+source, []byte("invalid archive"), 400)
-	// The default checks extracted bytes even when the upload compresses well.
-	upload("source_id="+source, archive(map[string]string{"index.html": strings.Repeat("x", int(config.DefaultPublishMaxBytes)+1)}), http.StatusRequestEntityTooLarge)
 	srv.cfg.PublishMaxBytes = 5
 	// Each file fits on its own, but their combined size exceeds the limit.
 	upload("source_id="+source, archive(map[string]string{"index.html": "new", "asset.js": "123"}), http.StatusRequestEntityTooLarge)

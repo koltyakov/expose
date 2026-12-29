@@ -3,6 +3,8 @@ package server
 import (
 	"sync"
 	"time"
+
+	"github.com/koltyakov/expose/internal/tunnelproto"
 )
 
 const (
@@ -34,6 +36,24 @@ type responseWindow struct {
 
 	recent int64 // consumed since the last review
 	review *time.Timer
+}
+
+// acknowledgeResponse tells a client that uses flow control that the visitor
+// received the oldest chunks of a response, and how large the tunnel's window
+// is now. It never blocks.
+func (s *session) acknowledgeResponse(id string, chunks int, window int64) {
+	if s.writer != nil {
+		s.acks.Add(id, chunks, window, s.sendResponseAck)
+	}
+}
+
+// announceResponseWindow sends a new window without acknowledging anything.
+func (s *session) announceResponseWindow(window int64) {
+	s.acknowledgeResponse("", 0, window)
+}
+
+func (s *session) sendResponseAck(id string, chunks int, window int64) error {
+	return s.writer.WriteJSONWait(tunnelproto.Message{Kind: tunnelproto.KindRespAck, RespAck: &tunnelproto.ResponseAck{ID: id, Chunks: chunks, Window: window}})
 }
 
 // responseWindowLimit is the largest window for sess, or zero when its queue

@@ -286,7 +286,7 @@ func TestConcurrentStreamBurstsCompleteWithoutQueueRejections(t *testing.T) {
 			}
 			w := httptest.NewRecorder()
 			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
-			complete := srv.writeStreamedResponseBody(w, req, pending, time.Second)
+			complete := srv.writeStreamedResponseBody(w, req, pending, time.Second) == nil
 			pending.discardBody()
 			results <- result{id: id, complete: complete, body: w.Body.String()}
 		})

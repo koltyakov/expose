@@ -74,13 +74,13 @@ sequenceDiagram
 - HTTP/3 compatibility mode keeps an outer length prefix so one H3 stream can carry many frames, but the inner frame format is the same as WebSocket.
 - WebSocket text frames are no longer used by the built-in client and server during normal runtime traffic.
 
-Public HTTP request and response bodies have no tunnel-wide total-size cap. Known-small requests up to 256 KiB are sent inline. Known-large requests and requests without a known `Content-Length` send their tunnel headers before reading the body, then forward each bounded read immediately. This happens after bounded WAF inspection, when enabled. WebSocket and HTTP/3 share the upload framing implementation.
+Public HTTP request and response bodies have no total-size cap unless the operator sets [transfer limits](server-configuration.md#transfer-limits). Known-small requests up to 256 KiB are sent inline. Known-large requests and requests without a known `Content-Length` send their tunnel headers before reading the body, then forward each bounded read immediately. This happens after bounded WAF inspection, when enabled. WebSocket and HTTP/3 share the upload framing implementation.
 
 For streamed requests, the app can respond before the upload finishes. An app that rejects a large upload with HTTP `413` can return that status while the caller is still sending. When rolling out this change on QUIC tunnels, update clients first: older clients can reset the worker and lose the app's response, producing `502`. Older servers wait for the upload to finish before forwarding the response.
 
-A response body is sent inline with its headers only when it completes within 25 ms of the headers and fits in 256 KiB. Otherwise the client forwards the headers and streams the body as it arrives. The server flushes streamed response headers immediately. Active uploads, downloads, and server-sent events can outlive the request timeout. Queue waits, response-header waits, stalled upstream reads, and public writes still have deadlines. Public response write deadlines apply to each write or flush, not the entire connection lifetime.
+A response body is sent inline with its headers only when it completes within 25 ms of the headers and fits in 256 KiB. Otherwise the client forwards the headers and streams the body as it arrives. The server flushes streamed response headers immediately. Active uploads, downloads, and server-sent events can outlive the request timeout. Queue waits, response-header waits, and public writes still have deadlines. A response may stay quiet for as long as the application likes, unless the operator sets `EXPOSE_STREAM_IDLE_TIMEOUT`. If the client or the server is [v0.34.0 or older](upgrading.md#some-fixes-need-both-sides), that side still cuts it after `EXPOSE_REQUEST_TIMEOUT`. A quiet response keeps its request slot until the visitor disconnects. Public response write deadlines apply to each write or flush, not the entire connection lifetime.
 
-Multiplexed streamed HTTP response-body queues also have retained-buffer budgets, defaulting to 32 MiB per tunnel and 128 MiB across the server. Accounting uses buffer capacity, not just payload length. A full queue or exhausted budget cancels only that request without blocking the shared reader. [Flow control](#response-flow-control) keeps slow visitors from filling these queues. These limits do not cover inline responses, all process memory, WebSocket message queues, or QUIC's internal buffers. Dedicated HTTP/3 worker streams instead use transport flow control without these application response queues. Upstream applications remain responsible for their own upload limits. Registration and server-hosted publication uploads retain their separate size limits.
+Multiplexed streamed HTTP response-body queues also have retained-buffer budgets, defaulting to 32 MiB per tunnel and 128 MiB across the server. Accounting uses buffer capacity, not just payload length. A full queue or exhausted budget cancels only that request without blocking the shared reader. [Flow control](#response-flow-control) keeps slow visitors from filling these queues. These limits do not cover inline responses, all process memory, WebSocket message queues, or QUIC's internal buffers. Dedicated HTTP/3 worker streams instead use transport flow control without these application response queues. Upstream applications remain responsible for their own upload limits. Registration requests and server-hosted publications have separate limits.
 
 ### Response flow control
 
@@ -99,7 +99,21 @@ Slow downloads still take up capacity:
 
 Both ends must support flow control. With an older client or server, or a per-tunnel or global response budget below 4 MiB, a download is cancelled once the visitor falls behind by the queue budget. Dedicated HTTP/3 worker streams avoid that on older versions, because they use QUIC flow control. `--transport=quic` uses them when the server supports them and falls back to compatibility mode otherwise.
 
+### Upload flow control
+
+Uploads on these tunnels have the same problem in the other direction: the client cannot stop reading the shared connection because one local application reads its upload slowly. When a client connects, it offers a 16 MiB window for all uploads together in the `X-Expose-Upload-Window` header. The server marks each streamed request with `flow_control`, counts what is in flight, and waits for the client's `req_ack` frames before it sends more. The visitor then slows down to the speed of the application. Uploads share the window as responses do, with up to 1 MiB for each even when others hold all of it.
+
+An application may answer without reading its upload. The client then discards the rest, and the visitor receives the full response.
+
+The acknowledgements also show that the application is still reading. The client sends one at least every 500 ms while the application takes data, even if it has not finished a chunk. Each one restarts the response-header timeout and the idle limit. Dedicated HTTP/3 worker streams are paced by QUIC flow control and need no window, but they carry the same acknowledgements for this purpose.
+
+Both ends must support this. Otherwise an upload on a shared connection fails once the application falls more than 64 chunks behind, and on any transport the header timeout counts from the last data sent, not from the last data read.
+
+### WebSocket messages
+
 Application WebSockets on shared tunnels accept text and binary messages up to **8 MiB minus 64 bytes** (8,388,544 payload bytes). Both the visitor and local-app ingress reject larger messages with WebSocket close code 1009 before forwarding. The 64 bytes cover one queue entry. If decoder slack or a shared frame ID would push an otherwise legal message over the socket budget, the queue copies just the payload.
+
+Dedicated HTTP/3 streams accept messages up to 32 MiB from the visitor and 64 MiB from the local app. These limits are fixed, because a message travels in one tunnel frame. They apply to single messages, not to the connection: a WebSocket may transfer any amount of data for any length of time.
 
 Queued and in-flight writes share limits of 8 MiB per socket, 16 MiB per tunnel, and 128 MiB across the server or across tunnel clients in one process. Each reservation includes retained capacity, retained strings and the 64-byte entry allowance. The count caps are 64 queued writes toward a visitor and 256 toward a local app.
 

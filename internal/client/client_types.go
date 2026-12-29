@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/koltyakov/expose/internal/config"
+	"github.com/koltyakov/expose/internal/netutil"
 	"github.com/koltyakov/expose/internal/selfupdate"
 	"github.com/koltyakov/expose/internal/traffic"
+	"github.com/koltyakov/expose/internal/tunnelproto"
 )
 
 // TunnelReadyEvent is emitted when a client successfully registers and has an
@@ -144,6 +146,13 @@ const (
 	// and still be sent inline with its headers. Slower bodies are streamed.
 	inlineResponseWindow    = 25 * time.Millisecond
 	streamingReqBodyBufSize = 64
+	// uploadWindow is what the server may send of all streamed request bodies
+	// on a shared tunnel before local applications take it. It bounds queued
+	// memory, not upload sizes, and must cover the tunnel's bandwidth times
+	// its round trip.
+	uploadWindow = 16 << 20
+	// pacedReqBodyBufSize holds every chunk that fits in uploadWindow.
+	pacedReqBodyBufSize = uploadWindow / tunnelproto.MinRequestChunkCharge
 	// localWSWriteQueueSize bounds messages queued for one local websocket.
 	// A consumer that falls further behind is closed, as on the server.
 	localWSWriteQueueSize   = 256
@@ -195,6 +204,7 @@ func newForwardHTTPTransport(cfg config.ClientConfig) *http.Transport {
 	// and refreshes that deadline during an active upload. A fixed transport
 	// timeout would silently cap larger server-configured header timeouts.
 	tr.ResponseHeaderTimeout = 0
+	netutil.BoundLocalWriteBuffer(tr)
 	return tr
 }
 

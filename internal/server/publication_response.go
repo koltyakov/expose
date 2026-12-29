@@ -1,6 +1,9 @@
 package server
 
-import "net/http"
+import (
+	"net/http"
+	"slices"
+)
 
 // publicationResponseWriter releases the directory-lifetime lock once a
 // handler has assembled its response, before any potentially blocking write.
@@ -19,5 +22,15 @@ func (w *publicationResponseWriter) WriteHeader(status int) {
 
 func (w *publicationResponseWriter) Write(p []byte) (int, error) {
 	w.release()
-	return w.ResponseWriter.Write(p)
+	// A whole listing can exceed one write interval even with a responsive
+	// client. Give the deadline writer a chance to renew it between chunks.
+	total := 0
+	for chunk := range slices.Chunk(p, 32<<10) {
+		n, err := w.ResponseWriter.Write(chunk)
+		total += n
+		if err != nil {
+			return total, err
+		}
+	}
+	return total, nil
 }

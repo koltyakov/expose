@@ -545,6 +545,49 @@ func TestPubWatchRetriesFailedUpdates(t *testing.T) {
 	}
 }
 
+func TestPubWatchWaitsForChangeAfterResourceError(t *testing.T) {
+	for _, status := range []int{http.StatusRequestEntityTooLarge, http.StatusInsufficientStorage} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			root := t.TempDir()
+			writeIncrementalCLIFile(t, root, "index.html", "old")
+			h, client, opts, initial, snapshot := newPubWatchTestServer(t, root)
+			h.failCount, h.failStatus = 1, status
+			writeIncrementalCLIFile(t, root, "index.html", "oversized")
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			var output pubWatchTestOutput
+			var polls, published int
+			reported := false
+			output.onEvent = func(event pubWatchEvent) {
+				switch event.Type {
+				case "error":
+					reported = strings.Contains(event.Message, strconv.Itoa(status)) && strings.Contains(event.Message, "retry this update")
+				case "stats":
+					if reported {
+						polls++
+						if polls == 8 {
+							writeIncrementalCLIFile(t, root, "index.html", "fixed")
+						}
+					}
+				case "published":
+					published++
+					if published == 2 {
+						cancel()
+					}
+				}
+			}
+			if err := watchPublishedSite(ctx, client, opts, initial, snapshot, &output, false, true, fastPubWatchTiming()); err != nil {
+				t.Fatal(err)
+			}
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if !reported || polls < 8 || published != 2 || h.posts != 2 || h.commits != 1 {
+				t.Fatalf("reported=%v polls=%d published=%d posts=%d commits=%d", reported, polls, published, h.posts, h.commits)
+			}
+		})
+	}
+}
+
 func TestPubWatchRecoversFromIncompleteBuild(t *testing.T) {
 	root := t.TempDir()
 	writeIncrementalCLIFile(t, root, "index.html", "old")
@@ -945,6 +988,9 @@ func TestPubWatchCancelsInFlightUpload(t *testing.T) {
 	h.block = make(chan struct{})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	// Cancel once the server has read the archive and is waiting to commit.
+	// Seeing h.active alone can race the first read and truncate the gzip header.
+	h.onPost = func(int) { cancel() }
 	changed := false
 	var output pubWatchTestOutput
 	output.onEvent = func(event pubWatchEvent) {
@@ -954,12 +1000,6 @@ func TestPubWatchCancelsInFlightUpload(t *testing.T) {
 		if !changed {
 			changed = true
 			writeIncrementalCLIFile(t, root, "index.html", "new")
-		}
-		h.mu.Lock()
-		active := h.active
-		h.mu.Unlock()
-		if active > 0 {
-			cancel()
 		}
 	}
 	if err := watchPublishedSite(ctx, client, opts, initial, snapshot, &output, false, true, fastPubWatchTiming()); err != nil {

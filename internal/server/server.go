@@ -22,6 +22,7 @@ import (
 	"github.com/koltyakov/expose/internal/domain"
 	"github.com/koltyakov/expose/internal/publish"
 	"github.com/koltyakov/expose/internal/store/sqlite"
+	"github.com/koltyakov/expose/internal/streamflow"
 	"github.com/koltyakov/expose/internal/tunnelproto"
 	"github.com/koltyakov/expose/internal/tunneltransport"
 	"github.com/koltyakov/expose/internal/turnrelay"
@@ -141,6 +142,7 @@ type Server struct {
 	responseLoans        byteBudget // see responseWindow
 	queuedWebSockets     bytebudget.Counter
 	responseQueueRejects atomic.Int64
+	limitHits            limitCounters
 
 	rejectionLogLimiter *rateLimiter
 	// bypassFailureLogs collapses repeated local-service failures, e.g. one
@@ -190,7 +192,9 @@ type session struct {
 	closing          atomic.Bool
 	queuedResponses  byteBudget
 	window           responseWindow
-	acks             responseAcks
+	acks             streamflow.Acks
+	uploads          streamflow.Sender
+	uploadWindow     int64 // offered by the client, zero if it cannot pace uploads
 	queuedWebSockets bytebudget.Counter
 }
 
@@ -282,6 +286,7 @@ func New(cfg config.ServerConfig, store *sqlite.Store, logger *slog.Logger, vers
 			logger.Warn("access cookie secret not configured; using an ephemeral secret, protected-route form sessions will reset on restart", "env", "EXPOSE_ACCESS_COOKIE_SECRET")
 		}
 	}
+	warnUnlimitedPublishing(cfg, logger)
 	var publicLimiter *rateLimiter
 	if cfg.PublicRateLimitRPS > 0 {
 		publicLimiter = newConfiguredRateLimiter(
@@ -340,6 +345,21 @@ func New(cfg config.ServerConfig, store *sqlite.Store, logger *slog.Logger, vers
 	s.responseLoans.limit = s.queuedResponses.limit / 2
 	s.initBypasses(store)
 	return s
+}
+
+// warnUnlimitedPublishing names what an API key holder may use up when a
+// publishing limit is off. An unset size limit counts, because servers up to
+// v0.34.0 defaulted to 10 MiB.
+func warnUnlimitedPublishing(cfg config.ServerConfig, logger *slog.Logger) {
+	if logger == nil {
+		return
+	}
+	if cfg.PublishMaxBytes == 0 {
+		logger.Warn("published sites have no size limit; one API key can fill the disk", "env", "EXPOSE_PUBLISH_MAX_BYTES")
+	}
+	if cfg.PublishMaxFiles == 0 {
+		logger.Warn("published sites have no file count limit; one API key can exhaust the server's memory", "env", "EXPOSE_PUBLISH_MAX_FILES")
+	}
 }
 
 func queuedResponseLimit(value, fallback int64) int64 {

@@ -15,6 +15,7 @@ import (
 
 	"github.com/koltyakov/expose/internal/config"
 	"github.com/koltyakov/expose/internal/netutil"
+	"github.com/koltyakov/expose/internal/streamflow"
 	"github.com/koltyakov/expose/internal/timerpool"
 	"github.com/koltyakov/expose/internal/traffic"
 	"github.com/koltyakov/expose/internal/tunnelproto"
@@ -152,8 +153,73 @@ func (c *Client) forwardLocal(ctx context.Context, base *url.URL, req *tunnelpro
 	}
 }
 
+// requestBody is a streamed request body that arrives in chunks.
+type requestBody struct {
+	chunks <-chan []byte
+	report *uploadReporter // nil if the server does not want to know
+}
+
+// release recycles a chunk received from chunks.
+func (b *requestBody) release(chunk []byte) {
+	size := len(chunk)
+	tunnelproto.ReleaseBodyChunk(chunk)
+	b.report.consumed(size)
+}
+
+// uploadReportInterval is how often the server hears that a slow application
+// still takes an upload. It must stay well below any useful request timeout.
+const uploadReportInterval = 500 * time.Millisecond
+
+// uploadPieceSize is how much of a chunk the application has to take to count as
+// progress.
+const uploadPieceSize = 32 << 10
+
+// uploadReporter tells the server how far the local application has taken one
+// streamed request body. The server paces uploads on a shared tunnel by it, and
+// restarts its timeouts. It is not safe for concurrent use, and nil reports
+// nothing.
+type uploadReporter struct {
+	send  func(chunks int) // acknowledges the oldest chunks; must not block
+	paced bool             // the server waits for acknowledgements
+
+	chunks int   // consumed since the last report
+	charge int64 // what the server counts for them
+	last   time.Time
+}
+
+func newUploadReporter(paced bool, send func(chunks int)) *uploadReporter {
+	return &uploadReporter{send: send, paced: paced, last: time.Now()}
+}
+
+// progress notes that the application took a piece of the current chunk.
+func (u *uploadReporter) progress() {
+	if u != nil && time.Since(u.last) >= uploadReportInterval {
+		u.flush()
+	}
+}
+
+// consumed notes that a chunk has left the queue, whether the application got it
+// or not. Chunks are counted in order.
+func (u *uploadReporter) consumed(size int) {
+	if u == nil || size == 0 { // the server never counts empty chunks
+		return
+	}
+	u.chunks++
+	u.charge += tunnelproto.RequestChunkCharge(size)
+	if u.paced && u.charge >= streamflow.AckBytes {
+		u.flush()
+		return
+	}
+	u.progress()
+}
+
+func (u *uploadReporter) flush() {
+	u.send(u.chunks)
+	u.chunks, u.charge, u.last = 0, 0, time.Now()
+}
+
 // forwardAndSend handles a tunnelled HTTP request, optionally with a streamed
-// request body (bodyCh != nil), forwards it to the local upstream, and sends
+// request body, forwards it to the local upstream, and sends
 // the response back through writeMsg. Large response bodies (exceeding
 // streamingThreshold) are streamed as multiple messages instead of being
 // buffered entirely in memory.
@@ -161,7 +227,7 @@ func (c *Client) forwardAndSend(
 	ctx context.Context,
 	base *url.URL,
 	req *tunnelproto.HTTPRequest,
-	bodyCh <-chan []byte,
+	streamedBody *requestBody,
 	writeMsg func(tunnelproto.Message) error,
 	writeRespBodyChunk func(id string, payload []byte) error,
 ) {
@@ -169,46 +235,49 @@ func (c *Client) forwardAndSend(
 	target := joinForwardTarget(base, req.Path, req.RawPath, req.Query)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	timeout := c.upstreamIdleTimeout(req)
-	activity := newRequestActivity(timeout, cancel)
+	activity := newRequestActivity(c.upstreamIdleTimeout(req), cancel)
 	defer activity.stop()
 
 	// Build request body reader.
 	var body io.Reader
 	var pipeReader *io.PipeReader
 	contentLength := int64(-1)
-	if bodyCh != nil {
+	if streamedBody != nil {
 		pr, pw := io.Pipe()
 		pipeReader = pr
 		go func() {
 			defer func() { _ = pw.Close() }()
 			defer func() {
-				for chunk := range bodyCh {
-					tunnelproto.ReleaseBodyChunk(chunk)
+				// The application wants no more. Keep taking chunks, so the
+				// visitor can finish sending and read the response.
+				for chunk := range streamedBody.chunks {
+					streamedBody.release(chunk)
 				}
 			}()
 			for {
 				select {
-				case chunk, ok := <-bodyCh:
+				case chunk, ok := <-streamedBody.chunks:
 					if !ok {
 						return
 					}
 					data := chunk
 					for len(data) > 0 {
-						written, err := pw.Write(data)
+						// A write returns only when the application took all of it.
+						written, err := pw.Write(data[:min(len(data), uploadPieceSize)])
 						if written > 0 {
 							c.recordTraffic(traffic.DirectionInbound, int64(written))
 							activity.touch()
+							streamedBody.report.progress()
 							data = data[written:]
 						}
 						if err != nil {
-							tunnelproto.ReleaseBodyChunk(chunk)
+							streamedBody.release(chunk)
 							return
 						}
 					}
 					// The pipe reader has copied every byte once Write returns,
 					// so the chunk's pooled buffer can be recycled.
-					tunnelproto.ReleaseBodyChunk(chunk)
+					streamedBody.release(chunk)
 				case <-ctx.Done():
 					pw.CloseWithError(ctx.Err())
 					return
@@ -261,7 +330,7 @@ func (c *Client) forwardAndSend(
 	}
 
 	resp, err := c.fwdClient.Do(localReq)
-	activity.finishHeaders()
+	activity.stop()
 	if err != nil {
 		status, message := http.StatusBadGateway, "local upstream unavailable"
 		switch {
@@ -286,9 +355,6 @@ func (c *Client) forwardAndSend(
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusSwitchingProtocols && resp.Body != http.NoBody {
-		resp.Body = idleResponseBody{ReadCloser: resp.Body, activity: activity}
-	}
 
 	respHeaders := tunnelproto.ShallowCloneHeaders(resp.Header)
 	netutil.RemoveHopByHopHeadersPreserveUpgrade(respHeaders)
@@ -450,7 +516,7 @@ func (c *Client) forwardAndSend(
 		}
 		if !errors.Is(read.err, io.EOF) {
 			// Tell the server the stream failed so it aborts the public
-			// request immediately instead of waiting out the chunk timeout.
+			// request, which may otherwise wait for more without a limit.
 			_ = writeMsg(tunnelproto.Message{
 				Kind:      tunnelproto.KindRespBodyEnd,
 				BodyChunk: &tunnelproto.BodyChunk{ID: req.ID, Error: "local upstream read failed"},

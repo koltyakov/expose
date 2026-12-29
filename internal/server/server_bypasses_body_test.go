@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"io"
 	"testing"
 	"time"
@@ -28,8 +29,8 @@ func (*ctxBlockingBody) Close() error { return nil }
 func TestBypassResponseBodyReusesStallTimer(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	var failed bool
-	body := newBypassResponseBody(&ctxBlockingBody{ctx: ctx}, cancel, 50*time.Millisecond, &failed)
+	var failed error
+	body := newBypassResponseBody(&ctxBlockingBody{ctx: ctx}, cancel, 50*time.Millisecond, &failed, &uploadProgress{})
 	timer := body.stall
 	if _, err := body.Read(make([]byte, 8)); err != nil {
 		t.Fatal(err)
@@ -39,8 +40,8 @@ func TestBypassResponseBodyReusesStallTimer(t *testing.T) {
 	if err == nil || time.Since(started) > time.Second {
 		t.Fatalf("stalled upstream body was not cancelled: %v after %s", err, time.Since(started))
 	}
-	if !failed {
-		t.Fatal("stalled body not reported as failed")
+	if limit, ok := errors.AsType[*limitError](failed); !ok || limit.reason != rejectionStreamIdle {
+		t.Fatalf("stalled body reported as %v, want the idle limit", failed)
 	}
 	if body.stall != timer {
 		t.Fatal("stall timer was not reused across reads")
@@ -54,7 +55,7 @@ func TestBypassResponseBodyReusesStallTimer(t *testing.T) {
 func TestBypassResponseBodyFastReadsDoNotCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	body := newBypassResponseBody(io.NopCloser(io.LimitReader(zeroReader{}, 1<<20)), cancel, 20*time.Millisecond, nil)
+	body := newBypassResponseBody(io.NopCloser(io.LimitReader(zeroReader{}, 1<<20)), cancel, 20*time.Millisecond, nil, &uploadProgress{})
 	if _, err := io.Copy(io.Discard, body); err != nil {
 		t.Fatal(err)
 	}

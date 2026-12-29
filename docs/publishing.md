@@ -97,7 +97,7 @@ expose pub ./dist --full
 
 The client fetches the published files' relative paths, sizes, and SHA-256 checksums, then hashes the local public files and compares their contents. Only new and updated files go into the upload. Files removed locally are deleted remotely, and unchanged files are reused from the server's existing publication. Before archiving, the CLI shows file counts and total uncompressed sizes for new, updated, deleted, and unchanged files. New and updated sizes use the current local contents; deleted sizes use the published contents being removed.
 
-The server caches encoded file lists by immutable publication revision, with limits of 128 entries and 8 MiB of retained buffer capacity. Repeated comparisons reuse the checksums; replacement and deletion evict the previous revision. API responses release the publication lock before writing to the network, so a stalled listing or upload response cannot hold up publication cleanup.
+The server caches encoded file lists by immutable publication revision, with limits of 128 entries and 8 MiB of retained buffer capacity. Larger lists still work, but the server recomputes them on demand. Replacement and deletion evict the previous revision. API responses release the publication lock before writing to the network, so a stalled listing or upload response cannot hold up publication cleanup.
 
 The first incremental publication uploads all public files. A deletion-only upload sends no file contents. If nothing changed, publishing sends only the target manifest to renew the site's TTL, without transferring file contents. The `Published` summary still shows the public URL and updated expiry. `--json` suppresses progress and returns publication metadata.
 
@@ -239,13 +239,30 @@ Rejected entries include:
 
 These are filename and file-type guards. Publish a build output directory containing only public assets. Secrets embedded in JavaScript or other otherwise-allowed files cannot be identified by these checks.
 
-The server limits each site's total extracted file size to **10 MiB** by default. Configure it with `EXPOSE_PUBLISH_MAX_BYTES` or `--publish-max-bytes`, using a positive byte count. For example, allow 25 MiB:
+## Publishing limits
+
+By default, a site may have up to 20,000 files of any size. **Set a size limit before letting other people publish on your server.** Without one, a single API key can fill the disk. For example, to allow 100 MiB per site:
 
 ```bash
-expose server --publish-max-bytes=26214400
+expose server --publish-max-bytes=104857600
 ```
 
-This configured limit applies to the sum of all files, including reused files on incremental updates. Separately, archives accept at most 20,000 entries, counting files and explicit directory records. Incremental target manifests accept at most 20,000 files, including unchanged files, and at most 8 MiB of uncompressed JSON metadata. The control manifest does not count as a content entry or against the content-byte budget. The CLI checks file counts and encoded manifest size before uploading. Exceeding any of these server limits returns HTTP `413`; staging files are removed and an existing publication stays intact. There is no separate compressed-size cap. Invalid archives never become routable. There is no upload-policy override for blocked files.
+Servers up to v0.34.0 limited each site to 10 MiB by default. That no longer applies after an update, including an automatic one. [Upgrading](upgrading.md#breaking-change-published-sites-have-no-size-limit-by-default) explains how to keep it.
+
+Each setting accepts a non-negative integer. `0` disables that limit, and the server logs a warning at startup for each one that is off. For tunneled traffic, see [transfer limits](server-configuration.md#transfer-limits).
+
+- `EXPOSE_PUBLISH_MAX_BYTES` or `--publish-max-bytes` counts the uncompressed bytes of all files in the resulting site.
+- `EXPOSE_PUBLISH_MAX_FILES` or `--publish-max-files` counts every file, including empty files. Each explicit directory record in a full archive also counts once. Directories created implicitly for file paths do not count. The CLI writes only file records. The CLI up to v0.34.0 refuses to publish more than 20,000 files, no matter what the server allows, so update it as well when you raise this limit.
+
+Incremental updates count all target files, including those reused from the previous revision. The server checks the target manifest before extracting changed files. The manifest itself counts toward neither limit. There is no separate limit on compressed upload size or total manifest bytes. If you turn the file limit off, even a site within the byte limit can contain any number of empty files, each of which still needs storage and memory for metadata.
+
+| HTTP status | `X-Expose-Error` | What happened |
+| --- | --- | --- |
+| `413` | `publish-size-limit` | The site exceeds the configured byte limit. |
+| `413` | `publish-file-limit` | The site exceeds the configured entry count. |
+| `507` | `storage-full` | The server ran out of storage or reached its disk quota. |
+
+The response names the configured limit and its value for `413`. The server removes staging files and keeps the previous publication live. It logs the reason with the site, sampled when there are many, and counts every case in `expose_limit_hits_total{reason="..."}`. After a rejected watch update, the CLI waits for another local change or the next five-minute folder check. In staged mode, change the Git index or restart the command to retry.
 
 Authenticated publishing uploads have no total transfer deadline in the client or server, but the server waits at most **30 seconds** for progress on each upload body read. Configure this positive duration with `EXPOSE_PUBLISH_UPLOAD_IDLE_TIMEOUT` or `--publish-upload-idle-timeout`. An upload that keeps progressing can outlive this interval. A stalled upload receives HTTP `408`, its staging files are removed, and an existing publication stays intact.
 
@@ -277,6 +294,6 @@ Metadata contains the internal storage `id`, `hostname`, `created_at`, the `ws` 
 
 File listings return a JSON array of `{ "path": "index.html", "checksum": "<64 lowercase SHA-256 hex characters>", "size": 123 }` entries. If no publication matches under the authenticated key, the response is an empty array with `ETag: "new"`. File listings are not cached. A `domain` selector takes precedence over `source_id` when both are provided.
 
-An incremental tar archive starts with a regular `.expose-manifest.json` entry containing the complete target file array. Remaining entries contain only new or changed regular files. Paths omitted from the target manifest are deletions. The control entry is validated as metadata and never written into the published site. Missing `If-Match` returns `428`; a changed revision returns `412`. Path guards and the configured site-size limit still apply.
+An incremental tar archive starts with a regular `.expose-manifest.json` entry containing the complete target file array. Remaining entries contain only new or changed regular files. Paths omitted from the target manifest are deletions. The control entry is validated as metadata and never written into the published site. Missing `If-Match` returns `428`; a changed revision returns `412`. Path guards and both [publishing limits](#publishing-limits) still apply.
 
 Watch updates also send `site_id` to pin the original publication. If the selected publication no longer has that identity, the upload is rejected with `404` before committing any changes.

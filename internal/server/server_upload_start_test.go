@@ -14,7 +14,7 @@ import (
 
 // Drive both halves synchronously when testing the order of upload frames.
 func (s *Server) sendRequestBodyWith(reqID string, r *http.Request, headers map[string][]string, writeMsg func(tunnelproto.Message) error, writeChunk func([]byte) error) (bool, error) {
-	streamed, err := s.sendRequestHead(reqID, r, headers, 0, writeMsg)
+	streamed, err := s.sendRequestHead(reqID, r, headers, bodyFlow{}, writeMsg)
 	if err != nil || !streamed {
 		return streamed, err
 	}

@@ -6,6 +6,12 @@ package domain
 // resume a previously issued tunnel ID instead of allocating a replacement.
 const RegisterResumeTunnelHeader = "X-Expose-Resume-Tunnel"
 
+// UploadWindowHeader is sent by a client that connects a tunnel on which all
+// requests share one connection. It offers flow control for streamed request
+// bodies: how many bytes the server may have unacknowledged together. Older
+// servers ignore it, and without it the server does not pace uploads.
+const UploadWindowHeader = "X-Expose-Upload-Window"
+
 const CapabilityWAFIgnorePaths = "waf_ignore_paths_v1"
 
 // CapabilityConnectTokenHeader signals that the server accepts the tunnel

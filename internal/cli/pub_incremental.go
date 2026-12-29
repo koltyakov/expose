@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -67,12 +66,8 @@ func fetchPublishedFiles(ctx context.Context, client *http.Client, endpoint, key
 	if len(revision) < 2 || !strings.HasPrefix(revision, `"`) || !strings.HasSuffix(revision, `"`) {
 		return nil, "", fmt.Errorf("server did not provide an incremental publication revision; upgrade the server or use --full")
 	}
-	data, err := io.ReadAll(resp.Body)
+	files, err := publish.ReadFileListing(resp.Body)
 	if err != nil {
-		return nil, "", err
-	}
-	var files []domain.PublishedFile
-	if err := json.Unmarshal(data, &files); err != nil {
 		return nil, "", fmt.Errorf("invalid published file manifest: %w", err)
 	}
 	return files, revision, nil

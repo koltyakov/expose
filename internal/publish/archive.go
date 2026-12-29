@@ -15,29 +15,59 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
 	"github.com/koltyakov/expose/internal/domain"
 )
 
-const (
-	// MaxArchiveEntries bounds archive records, including explicit directories,
-	// and the number of files in an incremental target manifest.
-	MaxArchiveEntries = 20_000
-	// MaxManifestBytes bounds uncompressed incremental metadata independently
-	// of the site's configured content-byte budget.
-	MaxManifestBytes int64 = 8 << 20
+var (
+	ErrSiteTooLarge   = errors.New("site exceeds maximum extracted size")
+	ErrTooManyEntries = errors.New("site exceeds maximum entry count")
 )
 
-var (
-	ErrSiteTooLarge     = errors.New("site exceeds maximum extracted size")
-	ErrManifestTooLarge = errors.New("incremental manifest exceeds maximum size")
-	ErrTooManyEntries   = errors.New("site exceeds maximum entry count")
-)
+// Limits apply to the complete publication, including reused files. Explicit
+// directory records in a full archive count as entries. Zero disables a limit.
+type Limits struct {
+	MaxBytes int64
+	MaxFiles int
+}
+
+func (l Limits) checkCount(count int) error {
+	if l.MaxFiles > 0 && count > l.MaxFiles {
+		return fmt.Errorf("%w (%d entries)", ErrTooManyEntries, l.MaxFiles)
+	}
+	return nil
+}
+
+func (l Limits) checkSize(total, size int64) error {
+	if size < 0 {
+		return fmt.Errorf("invalid file size")
+	}
+	if l.MaxBytes > 0 && size > l.MaxBytes-total {
+		return fmt.Errorf("%w (%d bytes)", ErrSiteTooLarge, l.MaxBytes)
+	}
+	if size > math.MaxInt64-total {
+		return fmt.Errorf("site byte total overflows int64")
+	}
+	return nil
+}
+
+// Reject impossible filesystem paths before retaining names from manifests
+// or tar extensions. Windows extended paths can use 32K UTF-16 code units.
+func maxPathBytes() int {
+	if runtime.GOOS == "windows" {
+		return 3 * 32768
+	}
+	return 4096
+}
 
 // ValidatePath rejects unsafe names and private file paths.
 func ValidatePath(name string) error {
+	if len(name) > maxPathBytes() {
+		return fmt.Errorf("publish path too long")
+	}
 	if !fs.ValidPath(name) || name == "." || strings.ContainsAny(name, "\\:\x00") {
 		return fmt.Errorf("unsafe publish path %q", name)
 	}
@@ -117,14 +147,13 @@ func openArchiveRoot(dir string) (*os.Root, error) {
 
 func scanArchiveFiles(root *os.Root, warn func(string, error)) ([]string, int64, error) {
 	var names []string
-	total, err := walkPublicFiles(root, warn, math.MaxInt64, func(name string, _ os.FileInfo) {
+	total, err := walkPublicFiles(root, warn, func(name string, _ os.FileInfo) {
 		names = append(names, name)
 	})
 	return names, total, err
 }
 
-func walkPublicFiles(root *os.Root, warn func(string, error), maxBytes int64, visit func(string, os.FileInfo)) (int64, error) {
-	var count int
+func walkPublicFiles(root *os.Root, warn func(string, error), visit func(string, os.FileInfo)) (int64, error) {
 	var total int64
 	err := fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -152,18 +181,10 @@ func walkPublicFiles(root *os.Root, warn func(string, error), maxBytes int64, vi
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("publish only accepts regular files: %s", name)
 		}
-		limit := int64(math.MaxInt64)
-		if maxBytes > 0 {
-			limit = maxBytes
-		}
-		if info.Size() > limit-total {
-			return fmt.Errorf("%w (%d bytes)", ErrSiteTooLarge, limit)
-		}
-		if count >= MaxArchiveEntries {
-			return fmt.Errorf("%w (%d entries)", ErrTooManyEntries, MaxArchiveEntries)
+		if err := (Limits{}).checkSize(total, info.Size()); err != nil {
+			return err
 		}
 		total += info.Size()
-		count++
 		visit(name, info)
 		return nil
 	})
@@ -237,9 +258,6 @@ func archive(dir string, dst io.Writer, warn func(string, error), report func(Ar
 		if err != nil {
 			return err
 		}
-		if int64(len(metadata)) > MaxManifestBytes {
-			return fmt.Errorf("%w (%d bytes)", ErrManifestTooLarge, MaxManifestBytes)
-		}
 		if err := tw.WriteHeader(&tar.Header{Name: deltaManifestName, Mode: 0600, Size: int64(len(metadata)), Typeflag: tar.TypeReg}); err != nil {
 			return err
 		}
@@ -302,31 +320,32 @@ func (w *archiveProgressWriter) Write(p []byte) (int, error) {
 
 // Extract accepts only regular-file archives. dir must be a new private directory.
 func Extract(src io.Reader, dir string) error {
-	return ExtractWithLimit(src, dir, math.MaxInt64)
+	return ExtractWithLimit(src, dir, 0)
 }
 
-// ExtractWithLimit enforces a total extracted byte limit and MaxArchiveEntries,
-// counting both files and explicit directory records.
+// ExtractWithLimit enforces a total extracted byte limit when nonzero.
 func ExtractWithLimit(src io.Reader, dir string, maxBytes int64) error {
-	_, err := extractArchive(src, dir, maxBytes, false)
+	_, err := ExtractWithManifest(src, dir, maxBytes)
 	return err
 }
 
 // ExtractWithManifest is ExtractWithLimit that also returns the manifest of
 // the extracted files, hashed while they were written, in Manifest's order.
 func ExtractWithManifest(src io.Reader, dir string, maxBytes int64) ([]domain.PublishedFile, error) {
-	return extractArchive(src, dir, maxBytes, false)
+	return Limits{MaxBytes: maxBytes}.ExtractArchive(src, dir, false)
 }
 
 // ExtractDeltaWithLimit validates the target manifest and extracts changed files
 // into a new private directory. CompleteDelta must run before publishing it.
 func ExtractDeltaWithLimit(src io.Reader, dir string, maxBytes int64) ([]domain.PublishedFile, error) {
-	return extractArchive(src, dir, maxBytes, true)
+	return Limits{MaxBytes: maxBytes}.ExtractArchive(src, dir, true)
 }
 
-func extractArchive(src io.Reader, dir string, maxBytes int64, delta bool) ([]domain.PublishedFile, error) {
-	if maxBytes <= 0 {
-		return nil, fmt.Errorf("extracted size limit must be positive")
+// ExtractArchive checks limits before writing each file. For a delta, it
+// checks the complete target manifest before accepting any changed contents.
+func (l Limits) ExtractArchive(src io.Reader, dir string, delta bool) ([]domain.PublishedFile, error) {
+	if l.MaxBytes < 0 || l.MaxFiles < 0 {
+		return nil, fmt.Errorf("publish limits must be non-negative")
 	}
 	zr, err := gzip.NewReader(src)
 	if err != nil {
@@ -344,24 +363,16 @@ func extractArchive(src io.Reader, dir string, maxBytes int64, delta bool) ([]do
 		if header.Name != deltaManifestName || header.Typeflag != tar.TypeReg || header.Size < 0 {
 			return nil, fmt.Errorf("invalid incremental manifest header")
 		}
-		if header.Size > MaxManifestBytes {
-			return nil, fmt.Errorf("%w (%d bytes)", ErrManifestTooLarge, MaxManifestBytes)
-		}
-		// tar.Reader exposes at most header.Size bytes for this entry.
-		// Decode files individually to bound the slice before validation too.
-		manifest, err = decodeManifest(tr)
+		manifest, err = decodeManifest(tr, l, true)
 		if err != nil {
 			return nil, fmt.Errorf("invalid incremental manifest: %w", err)
-		}
-		if err := validateManifest(manifest, maxBytes, true); err != nil {
-			return nil, err
 		}
 		expected = make(map[string]domain.PublishedFile, len(manifest))
 		for _, file := range manifest {
 			expected[file.Path] = file
 		}
 	}
-	extracted, err := extractTar(tr, dir, maxBytes, expected)
+	extracted, err := extractTar(tr, dir, l, expected)
 	if err != nil {
 		return nil, err
 	}
@@ -413,7 +424,7 @@ func comparePaths(a, b string) int {
 
 // extractTar writes the archive's files into dir and returns them with the
 // checksums computed while writing.
-func extractTar(tr *tar.Reader, dir string, maxBytes int64, expected map[string]domain.PublishedFile) ([]domain.PublishedFile, error) {
+func extractTar(tr *tar.Reader, dir string, limits Limits, expected map[string]domain.PublishedFile) ([]domain.PublishedFile, error) {
 	var total int64
 	seen := make(map[string]bool)
 	var files []domain.PublishedFile
@@ -425,8 +436,8 @@ func extractTar(tr *tar.Reader, dir string, maxBytes int64, expected map[string]
 		if err != nil {
 			return nil, err
 		}
-		if len(seen) >= MaxArchiveEntries {
-			return nil, fmt.Errorf("%w (%d entries)", ErrTooManyEntries, MaxArchiveEntries)
+		if err := limits.checkCount(len(seen) + 1); err != nil {
+			return nil, err
 		}
 		name := h.Name
 		if h.Typeflag == tar.TypeDir {
@@ -435,15 +446,17 @@ func extractTar(tr *tar.Reader, dir string, maxBytes int64, expected map[string]
 		if err := ValidatePath(name); err != nil {
 			return nil, err
 		}
+		// archive/tar bounds individual PAX and GNU extension records. Do
+		// not retain a whole PAX record through a short path substring.
+		if h.PAXRecords != nil {
+			name = strings.Clone(name)
+		}
 		if seen[name] {
 			return nil, fmt.Errorf("duplicate archive path: %s", name)
 		}
 		seen[name] = true
-		if h.Size < 0 {
-			return nil, fmt.Errorf("invalid archive entry size: %s", name)
-		}
-		if h.Size > maxBytes-total {
-			return nil, fmt.Errorf("%w (%d bytes)", ErrSiteTooLarge, maxBytes)
+		if err := limits.checkSize(total, h.Size); err != nil {
+			return nil, err
 		}
 		total += h.Size
 		if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeDir {

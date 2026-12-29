@@ -18,7 +18,7 @@ func TestBypassCompressionNegotiationTransport(t *testing.T) {
 	t.Parallel()
 	for _, timeout := range []time.Duration{0, 3 * time.Second} {
 		srv := &Server{cfg: config.ServerConfig{
-			BaseDomain: "example.com", RequestTimeout: timeout,
+			BaseDomain: "example.com", RequestTimeout: timeout, StreamIdleTimeout: 2 * timeout,
 			Bypasses: []config.ServerBypass{{Subdomain: "fixture", Port: 8080}},
 		}}
 		srv.initBypasses(nil)
@@ -35,7 +35,7 @@ func TestBypassCompressionNegotiationTransport(t *testing.T) {
 		if wantTimeout == 0 {
 			wantTimeout = 30 * time.Second
 		}
-		if wrapped.timeout != wantTimeout || tr.ResponseHeaderTimeout != wantTimeout {
+		if wrapped.timeout != 2*timeout || tr.ResponseHeaderTimeout != wantTimeout {
 			t.Fatal("bypass header/body timeout settings changed")
 		}
 		base := http.DefaultTransport.(*http.Transport)

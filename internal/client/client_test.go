@@ -334,7 +334,7 @@ func TestLocalForwardPreservesContentLength(t *testing.T) {
 	c.forwardAndSend(context.Background(), base, &tunnelproto.HTTPRequest{
 		ID: "content-length-streamed", Method: http.MethodPost, Path: "/", Streamed: true,
 		Headers: map[string][]string{"Content-Length": {strconv.Itoa(len(streamedBody))}},
-	}, bodyCh, func(tunnelproto.Message) error { return nil }, nil)
+	}, &requestBody{chunks: bodyCh}, func(tunnelproto.Message) error { return nil }, nil)
 	assertReceived(streamedBody)
 }
 
@@ -1581,7 +1581,7 @@ func TestForwardAndSendStreamedRequestBody(t *testing.T) {
 		Path:     "/upload",
 		Streamed: true,
 	}
-	c.forwardAndSend(context.Background(), base, req, bodyCh, writeMsg, nil)
+	c.forwardAndSend(context.Background(), base, req, &requestBody{chunks: bodyCh}, writeMsg, nil)
 
 	expected := "chunk1-chunk2-chunk3"
 	if gotBody := string(<-bodyResultCh); gotBody != expected {

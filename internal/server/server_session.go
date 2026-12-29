@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/koltyakov/expose/internal/auth"
 	"github.com/koltyakov/expose/internal/config"
 	"github.com/koltyakov/expose/internal/domain"
+	"github.com/koltyakov/expose/internal/streamflow"
 	"github.com/koltyakov/expose/internal/tunnelproto"
 	"github.com/koltyakov/expose/internal/tunneltransport"
 	"github.com/koltyakov/expose/internal/waf"
@@ -29,6 +31,7 @@ type sessionActivateOptions struct {
 	h3Pool        *h3StreamPool
 	h3AuthToken   string
 	h3StreamV2    bool
+	uploadWindow  int64
 }
 
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
@@ -108,7 +111,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	s.activeTunnels.markConnected(snap.route.Domain.APIKeyID, tunnelID)
 	keepLiveRoute = true
 	writer := tunneltransport.NewWebSocketWritePump(conn, wsWriteTimeout, wsWriteControlQueueSize, wsWriteDataQueueSize)
-	s.activateSession(tunnelID, conn, transport, writer, sessionActivateOptions{})
+	s.activateSession(tunnelID, conn, transport, writer, sessionActivateOptions{uploadWindow: offeredUploadWindow(r)})
 }
 
 func (s *Server) handleConnectH3(w http.ResponseWriter, r *http.Request) {
@@ -212,6 +215,7 @@ func (s *Server) handleConnectH3(w http.ResponseWriter, r *http.Request) {
 	if !opts.h3StreamV2 {
 		opts.transportName = "quic"
 	}
+	opts.uploadWindow = offeredUploadWindow(r)
 	s.activateSession(tunnelID, nil, transport, writer, opts)
 }
 
@@ -290,6 +294,16 @@ func (s *Server) handleConnectH3Stream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// offeredUploadWindow reads the flow control a connecting client offers for
+// uploads. Windows too small to make progress count as none.
+func offeredUploadWindow(r *http.Request) int64 {
+	window, err := strconv.ParseInt(r.Header.Get(domain.UploadWindowHeader), 10, 64)
+	if err != nil || window < streamflow.MinShare {
+		return 0
+	}
+	return window
+}
+
 func (s *Server) consumeConnectToken(w http.ResponseWriter, r *http.Request) (string, bool) {
 	token := connectTokenFromRequest(r)
 	if token == "" {
@@ -339,6 +353,7 @@ func (s *Server) activateSession(
 		h3StreamV2:      opts.h3StreamV2,
 		h3StreamPool:    opts.h3Pool,
 		h3AuthToken:     strings.TrimSpace(opts.h3AuthToken),
+		uploadWindow:    opts.uploadWindow,
 		pending:         make(map[string]*pendingRequest),
 		wsPending:       make(map[string]*wsStream),
 		queuedResponses: byteBudget{limit: queuedResponseLimit(s.cfg.MaxQueuedResponseBytesPerTunnel, config.DefaultMaxQueuedResponseBytesPerTunnel)},
@@ -435,6 +450,7 @@ func (s *Server) readLoop(sess *session) {
 					sess.releasePending()
 					pending.deliverHeader(msg.Response)
 					pending.finish()
+					sess.uploads.Unpace(msg.Response.ID)
 				}
 			}
 		case tunnelproto.KindRespBody:
@@ -471,12 +487,20 @@ func (s *Server) readLoop(sess *session) {
 			}
 			if pending, ok := sess.pendingLoadAndDelete(msg.BodyChunk.ID); ok {
 				sess.releasePending()
+				sess.uploads.Unpace(msg.BodyChunk.ID)
 				if msg.BodyChunk.Error != "" {
 					s.log.Warn("upstream response stream failed, aborting",
 						"tunnel_id", sess.tunnelID, "req_id", msg.BodyChunk.ID, "error", msg.BodyChunk.Error)
 					pending.abort()
 				} else {
 					pending.finish()
+				}
+			}
+		case tunnelproto.KindReqAck:
+			if msg.ReqAck != nil {
+				sess.uploads.Acknowledge(msg.ReqAck.ID, msg.ReqAck.Chunks)
+				if pending, ok := sess.pendingLoad(msg.ReqAck.ID); ok {
+					pending.upload.touch()
 				}
 			}
 		case tunnelproto.KindWSOpenAck:

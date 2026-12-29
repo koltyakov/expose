@@ -67,6 +67,7 @@ var newPubWatchNotifierFunc = newPubWatchNotifier
 
 type pubWatchStatus struct {
 	Folder, State, StatsError string
+	PublishError              string
 	LastPublished             time.Time
 	Diff                      publish.FileDiff
 	Syncing                   bool
@@ -221,6 +222,7 @@ func watchPublishedSite(parent context.Context, client *http.Client, opts pubUpl
 	}
 	startUpload := func(snapshot map[string]os.FileInfo) {
 		uploadBusy = true
+		status.PublishError = ""
 		status.Syncing, status.SyncFrame = true, 0
 		status.SyncPercent = -1
 		if display.interactive {
@@ -474,6 +476,9 @@ func watchPublishedSite(parent context.Context, client *http.Client, opts pubUpl
 					status.State = "Publish failed; retrying: " + event.err.Error()
 					if terminal {
 						status.State = "Watch stopped: " + event.err.Error()
+					} else if httpErr.resourceLimit() {
+						status.PublishError = httpErr.Error()
+						status.State = "Waiting for changes"
 					}
 					if event.err.Error() != uploadError {
 						uploadError = event.err.Error()
@@ -483,6 +488,15 @@ func watchPublishedSite(parent context.Context, client *http.Client, opts pubUpl
 					}
 					if terminal {
 						return event.err
+					}
+					if httpErr.resourceLimit() {
+						// Skip retries for this snapshot. Saves made during the
+						// upload and the next periodic verification still compare
+						// against the actual server listing.
+						baseline = event.snapshot
+						nextVerify = time.Now().Add(timing.Verify)
+						nextRetry, retryDelay = time.Time{}, timing.Retry
+						continue
 					}
 					nextRetry = time.Now().Add(retryDelay)
 					retryDelay = min(retryDelay*2, 10*time.Second)

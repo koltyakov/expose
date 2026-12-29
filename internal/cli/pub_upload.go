@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/koltyakov/expose/internal/config"
 	"github.com/koltyakov/expose/internal/domain"
 	"github.com/koltyakov/expose/internal/publish"
 )
@@ -44,12 +45,25 @@ func (e pubHTTPError) Error() string {
 	if e.operation != "" {
 		prefix = e.operation + ": "
 	}
-	return fmt.Sprintf("%sserver returned %d %s: %s", prefix, e.status, http.StatusText(e.status), e.text)
+	text := config.SanitizeTerminalString(e.text)
+	if e.resourceLimit() && text != "" {
+		return fmt.Sprintf("%sHTTP %d: %s", prefix, e.status, text)
+	}
+	return fmt.Sprintf("%sserver returned %d %s: %s", prefix, e.status, http.StatusText(e.status), text)
+}
+
+// Older servers also send these status codes, without an X-Expose-Error.
+func (e pubHTTPError) resourceLimit() bool {
+	return e.status == http.StatusRequestEntityTooLarge || e.status == http.StatusInsufficientStorage
 }
 
 // uploadPublishedSite is shared by one-shot publishing and watch updates.
 func uploadPublishedSite(ctx context.Context, client *http.Client, opts pubUploadOptions) (pubUploadResult, error) {
 	var result pubUploadResult
+	// Both listing a cold revision and finalizing an upload can take longer
+	// than an ordinary management request. The caller can still cancel either.
+	uploadClient := *client
+	uploadClient.Timeout = 0
 	folder := opts.Folder
 	if opts.Staged != nil {
 		folder = opts.Staged.folder
@@ -80,7 +94,7 @@ func uploadPublishedSite(ctx context.Context, client *http.Client, opts pubUploa
 		if progress != nil {
 			progress.start("Comparing local files with the published site...")
 		}
-		remote, revision, err = fetchPublishedFiles(ctx, client, opts.Endpoint, opts.Key, opts.Name, opts.SourceID)
+		remote, revision, err = fetchPublishedFiles(ctx, &uploadClient, opts.Endpoint, opts.Key, opts.Name, opts.SourceID)
 		if err != nil {
 			return result, err
 		}
@@ -171,10 +185,6 @@ func uploadPublishedSite(ctx context.Context, client *http.Client, opts pubUploa
 		progress.upload(0, archiveSize)
 		req.Body = io.NopCloser(&pubUploadReader{r: archive, progress: progress, total: archiveSize})
 	}
-	// Keep management request timeouts, but let upload duration depend on the
-	// caller's context rather than archive size or connection speed.
-	uploadClient := *client
-	uploadClient.Timeout = 0
 	resp, err := uploadClient.Do(req)
 	if err != nil {
 		return result, err
@@ -184,6 +194,7 @@ func uploadPublishedSite(ctx context.Context, client *http.Client, opts pubUploa
 		text, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return result, pubHTTPError{status: resp.StatusCode, text: strings.TrimSpace(string(text))}
 	}
+	// This response is one site's metadata, independent of file count or size.
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&result.Site); err != nil {
 		return result, err
 	}

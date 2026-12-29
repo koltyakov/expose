@@ -25,6 +25,7 @@ Focused guides covering one topic each. Start with [Quick Start](quick-start.md)
 - [Web Application Firewall](waf.md) - Built-in WAF rules, configuration, and dashboard
 - [Security Model](security.md) - Authentication, encryption, and attack mitigation
 - [Auto-Update](auto-update.md) - Automatic and manual binary updates
+- [Upgrading](upgrading.md) - Breaking changes and what to set before an update
 
 ## DNS Setup
 

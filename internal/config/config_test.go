@@ -67,25 +67,40 @@ func TestTunnelRetentionConfig(t *testing.T) {
 	}
 }
 
-func TestPublishSizeLimitConfig(t *testing.T) {
-	t.Setenv("EXPOSE_PUBLISH_MAX_BYTES", "")
+func TestPublishLimitConfig(t *testing.T) {
+	names := []string{"EXPOSE_PUBLISH_MAX_BYTES", "EXPOSE_PUBLISH_MAX_FILES"}
+	flags := []string{"--publish-max-bytes", "--publish-max-files"}
+	for _, name := range names {
+		t.Setenv(name, "")
+	}
 	cfg, err := ParseServerFlags([]string{"--domain=example.com"})
-	if err != nil || cfg.PublishMaxBytes != 10<<20 {
-		t.Fatalf("default limit: %d, %v", cfg.PublishMaxBytes, err)
+	if err != nil || cfg.PublishMaxBytes != 0 || cfg.PublishMaxFiles != 20_000 {
+		t.Fatalf("default limits: %d, %d, %v", cfg.PublishMaxBytes, cfg.PublishMaxFiles, err)
 	}
-	t.Setenv("EXPOSE_PUBLISH_MAX_BYTES", "26214400")
+	t.Setenv(names[0], "26214400")
+	t.Setenv(names[1], "25000")
 	cfg, err = ParseServerFlags([]string{"--domain=example.com"})
-	if err != nil || cfg.PublishMaxBytes != 25<<20 {
-		t.Fatalf("env limit: %d, %v", cfg.PublishMaxBytes, err)
+	if err != nil || cfg.PublishMaxBytes != 25<<20 || cfg.PublishMaxFiles != 25000 {
+		t.Fatalf("env limits: %d, %d, %v", cfg.PublishMaxBytes, cfg.PublishMaxFiles, err)
 	}
-	cfg, err = ParseServerFlags([]string{"--domain=example.com", "--publish-max-bytes=5242880"})
-	if err != nil || cfg.PublishMaxBytes != 5<<20 {
-		t.Fatalf("flag limit: %d, %v", cfg.PublishMaxBytes, err)
+	cfg, err = ParseServerFlags([]string{"--domain=example.com", "--publish-max-bytes=5242880", "--publish-max-files=10"})
+	if err != nil || cfg.PublishMaxBytes != 5<<20 || cfg.PublishMaxFiles != 10 {
+		t.Fatalf("flag limits: %d, %d, %v", cfg.PublishMaxBytes, cfg.PublishMaxFiles, err)
 	}
-	for _, value := range []string{"0", "-1", "invalid"} {
-		t.Setenv("EXPOSE_PUBLISH_MAX_BYTES", value)
-		if _, err := ParseServerFlags([]string{"--domain=example.com"}); err == nil {
-			t.Fatalf("accepted invalid limit %q", value)
+	cfg, err = ParseServerFlags([]string{"--domain=example.com", "--publish-max-bytes=0", "--publish-max-files=0"})
+	if err != nil || cfg.PublishMaxBytes != 0 || cfg.PublishMaxFiles != 0 {
+		t.Fatalf("flags did not disable limits: %d, %d, %v", cfg.PublishMaxBytes, cfg.PublishMaxFiles, err)
+	}
+	for i, name := range names {
+		for _, value := range []string{"-1", "invalid", "9223372036854775808"} {
+			t.Setenv(name, value)
+			if _, err := ParseServerFlags([]string{"--domain=example.com"}); err == nil {
+				t.Fatalf("accepted %s=%q", name, value)
+			}
+			t.Setenv(name, "0")
+			if _, err := ParseServerFlags([]string{"--domain=example.com", flags[i] + "=" + value}); err == nil {
+				t.Fatalf("accepted %s=%q", flags[i], value)
+			}
 		}
 	}
 }
@@ -154,6 +169,46 @@ func TestQueuedResponseByteLimitConfig(t *testing.T) {
 			}
 		}
 		t.Setenv(name, "4096")
+	}
+}
+
+// Tunneled transfers are unlimited unless the operator sets a limit.
+func TestTransferLimitConfig(t *testing.T) {
+	limits := func(cfg ServerConfig) [4]int64 {
+		return [4]int64{cfg.MaxRequestBytes, cfg.MaxResponseBytes, int64(cfg.MaxStreamDuration), int64(cfg.StreamIdleTimeout)}
+	}
+	env := map[string]string{
+		"EXPOSE_MAX_REQUEST_BYTES":   "1000",
+		"EXPOSE_MAX_RESPONSE_BYTES":  "2000",
+		"EXPOSE_MAX_STREAM_DURATION": "1h",
+		"EXPOSE_STREAM_IDLE_TIMEOUT": "5m",
+	}
+	for name := range env {
+		t.Setenv(name, "")
+	}
+	cfg, err := ParseServerFlags([]string{"--domain=example.com"})
+	if err != nil || limits(cfg) != [4]int64{} {
+		t.Fatalf("defaults %v, %v; want no limits", limits(cfg), err)
+	}
+	for name, value := range env {
+		t.Setenv(name, value)
+	}
+	cfg, err = ParseServerFlags([]string{"--domain=example.com"})
+	if want := [4]int64{1000, 2000, int64(time.Hour), int64(5 * time.Minute)}; err != nil || limits(cfg) != want {
+		t.Fatalf("from the environment: %v, %v; want %v", limits(cfg), err, want)
+	}
+	cfg, err = ParseServerFlags([]string{"--domain=example.com", "--max-request-bytes=1", "--max-response-bytes=0", "--max-stream-duration=2s", "--stream-idle-timeout=0"})
+	if want := [4]int64{1, 0, int64(2 * time.Second), 0}; err != nil || limits(cfg) != want {
+		t.Fatalf("from flags: %v, %v; want %v", limits(cfg), err, want)
+	}
+	for name, value := range env {
+		for _, invalid := range []string{"-1", "-1s", "bad"} {
+			t.Setenv(name, invalid)
+			if _, err := ParseServerFlags([]string{"--domain=example.com"}); err == nil {
+				t.Errorf("accepted %s=%q", name, invalid)
+			}
+		}
+		t.Setenv(name, value)
 	}
 }
 

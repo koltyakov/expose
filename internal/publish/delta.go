@@ -24,7 +24,12 @@ func CompleteDelta(baseDir, dir string, manifest []domain.PublishedFile, maxByte
 // once published, so a reused file whose manifest entry matches by checksum
 // and size is linked without hashing it again; others are verified as before.
 func CompleteDeltaWithBase(baseDir, dir string, manifest []domain.PublishedFile, maxBytes int64, baseManifest []domain.PublishedFile) error {
-	if err := validateManifest(manifest, maxBytes, true); err != nil {
+	return Limits{MaxBytes: maxBytes}.CompleteDeltaWithBase(baseDir, dir, manifest, baseManifest)
+}
+
+// CompleteDeltaWithBase enforces the limits on all target files before reuse.
+func (l Limits) CompleteDeltaWithBase(baseDir, dir string, manifest, baseManifest []domain.PublishedFile) error {
+	if err := validateManifest(manifest, l, true); err != nil {
 		return err
 	}
 	var base *os.Root
@@ -98,6 +103,8 @@ func reuseFile(base *os.Root, baseDir, dir string, file domain.PublishedFile, ve
 	// Updates are extracted into fresh files, never written through these links.
 	if err := os.Link(filepath.Join(baseDir, filepath.FromSlash(file.Path)), target); err == nil {
 		return nil
+	} else if IsStorageFull(err) {
+		return err
 	}
 	// Fall back to a copy on filesystems that do not support hard links.
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
@@ -117,7 +124,7 @@ func reuseFile(base *os.Root, baseDir, dir string, file domain.PublishedFile, ve
 
 func verifyFileContent(f *os.File, file domain.PublishedFile) error {
 	hash := sha256.New()
-	n, err := io.Copy(hash, io.LimitReader(f, file.Size+1))
+	n, err := io.Copy(hash, f)
 	if err != nil {
 		return err
 	}

@@ -35,7 +35,7 @@
 2. The **client** registers via API key, then opens a persistent WebSocket or HTTP/3 tunnel to the server
 3. Requests and responses flow over the tunnel as versioned binary frames, with raw body bytes for inline and streamed payloads
 
-Large HTTP uploads and downloads stream in bounded chunks without a total-body size cap. Upstream applications enforce their own upload limits; WAF inspection, frame sizes, queues, and timeouts remain bounded.
+HTTP uploads, downloads, and event streams have no size or duration limit by default. If you host expose for other people, you can [set limits](docs/server-configuration.md#transfer-limits) on the server. Bodies stream in bounded chunks, so their size does not affect memory use. Single WebSocket messages have a [fixed maximum size](docs/architecture-overview.md#websocket-messages).
 
 For the full request lifecycle and component breakdown, see [Architecture Overview](docs/architecture-overview.md).
 For transport mode details (`ws|quic`) and QUIC requirements, see [Client Configuration](docs/client-configuration.md) and [UDP Deployment Topologies](docs/udp-deployment-topologies.md).

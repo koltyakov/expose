@@ -12,20 +12,20 @@ type siteDirPin struct {
 
 // siteDirPinSet keeps unpublished revision directories alive for readers that
 // work on them outside sitesMu: delta preparation, manifest hashing and file
-// totals. Its own mutex lets readers pin under the shared sitesMu.
+// totals. Active uploads also pin staging directories against orphan cleanup.
 //
 // Lock order is sitesMu, then mu. A pin is created only while sitesMu is held
-// in either mode, right after confirming the revision is published. Retirement
-// runs with sitesMu held exclusively, so once it sees no pin, none can appear.
-// Releasing a pin needs only mu.
+// in either mode, after confirming a revision or creating a staging directory.
+// Retirement runs with sitesMu held exclusively, so once it sees no pin, none
+// can appear. Releasing a pin needs only mu.
 type siteDirPinSet struct {
 	mu   sync.Mutex
 	dirs map[string]*siteDirPin
 }
 
-// pinSiteDir is called with sitesMu held, shared or exclusive, for a published
-// revision. Release the pin without holding sitesMu; it is safe to call more
-// than once.
+// pinSiteDir is called with sitesMu held, shared or exclusive, for a revision
+// or staging directory. Release the pin without holding sitesMu; it is safe
+// to call more than once.
 func (s *Server) pinSiteDir(dir string) func() {
 	pins := &s.siteDirPins
 	pins.mu.Lock()

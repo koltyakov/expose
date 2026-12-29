@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/koltyakov/expose/internal/config"
+	"github.com/koltyakov/expose/internal/netutil"
 	"github.com/koltyakov/expose/internal/store/sqlite"
 )
 
@@ -57,9 +58,10 @@ func (s *Server) initBypasses(store *sqlite.Store) {
 		// traffic redials per request and piles up TIME_WAIT sockets.
 		transport.MaxIdleConnsPerHost = transport.MaxIdleConns
 		transport.ResponseHeaderTimeout = durationOr(s.cfg.RequestTimeout, 30*time.Second)
+		netutil.BoundLocalWriteBuffer(transport)
 		route := &serverBypass{ServerBypass: cfg, owner: s, transport: transport, limits: bypassLimitsFor(cfg, s.cfg), upgrades: make(map[*trackedBypassUpgrade]struct{})}
 		proxy := &httputil.ReverseProxy{
-			Transport: trackingBypassTransport{bypassTransport{transport, transport.ResponseHeaderTimeout}, route},
+			Transport: trackingBypassTransport{bypassTransport{transport, s.cfg.StreamIdleTimeout}, route},
 			Rewrite: func(pr *httputil.ProxyRequest) {
 				pr.SetURL(target)
 				pr.Out.Host = pr.In.Host
@@ -103,19 +105,26 @@ func (s *Server) initBypasses(store *sqlite.Store) {
 	}
 }
 
-// The standard transport only times out response headers. Bound each blocked
-// body read as well, including over HTTP/3 where a public read deadline cannot
-// interrupt a stalled upstream response. Active streams may run indefinitely.
+// The standard transport only times out response headers. An operator can bound
+// each blocked body read as well, including over HTTP/3 where a public read
+// deadline cannot interrupt a stalled upstream response. A request body that the
+// service still takes counts as activity. By default, and while they are active,
+// streams may run indefinitely.
 type bypassTransport struct {
 	base    http.RoundTripper
-	timeout time.Duration
+	timeout time.Duration // StreamIdleTimeout, zero if unlimited
 }
 
 type bypassBodyFailureKey struct{}
 
 func (t bypassTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	ctx, cancel := context.WithCancel(r.Context())
-	resp, err := t.base.RoundTrip(r.WithContext(ctx))
+	upload := &uploadProgress{}
+	out := r.WithContext(ctx)
+	if t.timeout > 0 && r.Body != nil && r.Body != http.NoBody {
+		out.Body = &bypassRequestBody{r.Body, upload}
+	}
+	resp, err := t.base.RoundTrip(out)
 	if err != nil {
 		cancel()
 		return nil, err
@@ -128,34 +137,87 @@ func (t bypassTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 			return resp, nil
 		}
 	}
-	failed, _ := r.Context().Value(bypassBodyFailureKey{}).(*bool)
-	resp.Body = newBypassResponseBody(resp.Body, cancel, t.timeout, failed)
+	failed, _ := r.Context().Value(bypassBodyFailureKey{}).(*error)
+	resp.Body = newBypassResponseBody(resp.Body, cancel, t.timeout, failed, upload)
 	return resp, nil
+}
+
+// bypassRequestBody records when the service has taken enough for the transport
+// to read on.
+type bypassRequestBody struct {
+	io.ReadCloser
+	upload *uploadProgress
+}
+
+func (b *bypassRequestBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.upload.touch()
+	}
+	return n, err
 }
 
 type bypassResponseBody struct {
 	io.ReadCloser
 	cancel  context.CancelFunc
 	timeout time.Duration
-	failed  *bool // read and inspected by the proxy handler's goroutine
-	// stall cancels the upstream request when one Read blocks for timeout.
-	// One timer per body, re-armed per Read; created stopped so Read and
-	// Close only call its goroutine-safe methods.
-	stall *time.Timer
+	failed  *error // set and inspected by the proxy handler's goroutine
+	upload  *uploadProgress
+	// stall cancels the upstream request when one Read blocks for timeout and
+	// the upload does not move either. One timer per body, re-armed per Read;
+	// created stopped so Read and Close only call its goroutine-safe methods.
+	stall   *time.Timer
+	stalled atomic.Bool
+
+	mu    sync.Mutex
+	since time.Time // start of the Read in progress, zero between reads
 }
 
-func newBypassResponseBody(body io.ReadCloser, cancel context.CancelFunc, timeout time.Duration, failed *bool) *bypassResponseBody {
-	stall := time.AfterFunc(time.Hour, cancel)
-	stall.Stop()
-	return &bypassResponseBody{ReadCloser: body, cancel: cancel, timeout: timeout, failed: failed, stall: stall}
+func newBypassResponseBody(body io.ReadCloser, cancel context.CancelFunc, timeout time.Duration, failed *error, upload *uploadProgress) *bypassResponseBody {
+	b := &bypassResponseBody{ReadCloser: body, cancel: cancel, timeout: timeout, failed: failed, upload: upload}
+	b.stall = time.AfterFunc(time.Hour, b.expire)
+	b.stall.Stop()
+	return b
+}
+
+func (b *bypassResponseBody) expire() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.since.IsZero() {
+		return // the Read has ended meanwhile
+	}
+	if left := b.upload.left(b.since, b.timeout); left > 0 {
+		b.stall.Reset(left)
+		return
+	}
+	b.stalled.Store(true)
+	b.cancel()
+}
+
+func (b *bypassResponseBody) setReading(since time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.since = since
+	if since.IsZero() {
+		b.stall.Stop()
+	} else {
+		b.stall.Reset(b.timeout)
+	}
 }
 
 func (b *bypassResponseBody) Read(p []byte) (int, error) {
-	b.stall.Reset(b.timeout)
-	defer b.stall.Stop()
+	if b.timeout > 0 {
+		b.setReading(time.Now())
+		defer b.setReading(time.Time{})
+	}
 	n, err := b.ReadCloser.Read(p)
-	if err != nil && err != io.EOF && b.failed != nil {
-		*b.failed = true
+	if err != nil && err != io.EOF {
+		if b.stalled.Load() {
+			err = streamIdleLimit(b.timeout)
+		}
+		if b.failed != nil {
+			*b.failed = err
+		}
 	}
 	return n, err
 }
@@ -191,10 +253,15 @@ func (s *Server) serveBypass(w http.ResponseWriter, r *http.Request, host string
 		return true
 	}
 	defer route.release(upgrade)
-	var bodyFailed bool
-	ctx := context.WithValue(r.Context(), bypassBodyFailureKey{}, &bodyFailed)
+	var bodyErr error
+	ctx := context.WithValue(r.Context(), bypassBodyFailureKey{}, &bodyErr)
+	defer func() { // also runs when ReverseProxy aborts the response itself
+		if limit := limitHit(r, bodyErr); limit != nil {
+			s.recordCutByLimit(r, limit)
+		}
+	}()
 	route.proxy.ServeHTTP(w, r.WithContext(ctx))
-	if bodyFailed {
+	if bodyErr != nil {
 		// ReverseProxy only aborts automatically when net/http's server
 		// context key is present. HTTP/3 must also signal a truncated body
 		// as a failed transfer after the upstream timeout releases the slot.

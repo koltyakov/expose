@@ -18,6 +18,8 @@ type pendingRequest struct {
 	// ack reports chunks the visitor received to a client that accepted flow
 	// control, and is nil otherwise. Only the public handler uses it.
 	ack func(chunks int, size int64, keptUp bool)
+	// upload is the progress of the request body, if that is streamed.
+	upload uploadProgress
 
 	bodyMu    sync.Mutex
 	bodyReady chan struct{}
@@ -29,6 +31,7 @@ type pendingRequest struct {
 
 var (
 	errResponseClosed              = errors.New("response stream closed")
+	errResponseAborted             = errors.New("response stream ended before its body was complete")
 	errResponseQueueBudgetExceeded = errors.New("response queue byte budget exceeded")
 )
 

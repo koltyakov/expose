@@ -2,12 +2,14 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
 	"sync"
 	"time"
 
+	"github.com/koltyakov/expose/internal/streamflow"
 	"github.com/koltyakov/expose/internal/timerpool"
 	"github.com/koltyakov/expose/internal/tunnelproto"
 )
@@ -63,12 +65,21 @@ func getPooledBuf(pool *sync.Pool, size int) (*[]byte, []byte) {
 	return ref, buf
 }
 
+// bodyFlow is the flow control of one request on a shared tunnel. The zero
+// value uses none.
+type bodyFlow struct {
+	responseWindow int64 // offered to the client for a streamed response
+	uploadAcks     bool  // the client acknowledges what the application took of a streamed upload
+}
+
 // sendRequestHead writes the request envelope. Known-small bodies travel
 // inline and are fully consumed. streamed reports that the envelope announced
 // a streamed body: the caller then owns sending it with streamRequestBody,
 // which closes r.Body. The body is also closed when sending the envelope fails.
-// A responseWindow above zero offers flow control for a streamed response.
-func (s *Server) sendRequestHead(reqID string, r *http.Request, headers map[string][]string, responseWindow int64, writeMsg func(tunnelproto.Message) error) (streamed bool, err error) {
+// When reading it fails, a multiplexed one is left for the server to reset, as
+// in streamRequestBody.
+// flow announces flow control for the bodies in both directions.
+func (s *Server) sendRequestHead(reqID string, r *http.Request, headers map[string][]string, flow bodyFlow, writeMsg func(tunnelproto.Message) error) (streamed bool, err error) {
 	requestTimeoutMs := s.requestTimeoutMillis()
 	if !hasRequestBody(r) {
 		return false, writeMsg(tunnelproto.Message{
@@ -82,12 +93,11 @@ func (s *Server) sendRequestHead(reqID string, r *http.Request, headers map[stri
 				Headers:   headers,
 				TimeoutMs: requestTimeoutMs,
 
-				ResponseWindow: responseWindow,
+				ResponseWindow: flow.responseWindow,
 			},
 		})
 	}
 	if r.ContentLength > 0 && r.ContentLength <= streamingThreshold {
-		defer func() { _ = r.Body.Close() }()
 		pool, size := &requestSmallChunkPool, smallBodyBufferSize
 		if r.ContentLength > int64(size) {
 			pool, size = &requestFirstChunkPool, streamingThreshold+1
@@ -95,6 +105,9 @@ func (s *Server) sendRequestHead(reqID string, r *http.Request, headers map[stri
 		ref, buf := getPooledBuf(pool, size)
 		defer pool.Put(ref)
 		n, err := io.ReadFull(r.Body, buf[:int(r.ContentLength)])
+		if err == nil || r.ProtoMajor == 1 {
+			_ = r.Body.Close()
+		}
 		if err != nil {
 			return false, err
 		}
@@ -110,7 +123,7 @@ func (s *Server) sendRequestHead(reqID string, r *http.Request, headers map[stri
 				Body:      buf[:n],
 				TimeoutMs: requestTimeoutMs,
 
-				ResponseWindow: responseWindow,
+				ResponseWindow: flow.responseWindow,
 			},
 		})
 	}
@@ -126,7 +139,8 @@ func (s *Server) sendRequestHead(reqID string, r *http.Request, headers map[stri
 			Streamed:  true,
 			TimeoutMs: requestTimeoutMs,
 
-			ResponseWindow: responseWindow,
+			ResponseWindow: flow.responseWindow,
+			FlowControl:    flow.uploadAcks,
 		},
 	}); err != nil {
 		_ = r.Body.Close()
@@ -175,6 +189,9 @@ func (u *requestUpload) streamRequestBody(reqID string, writeMsg func(tunnelprot
 		if cn > 0 {
 			sent += int64(cn)
 			if wErr := writeChunk(chunkBuf[:cn]); wErr != nil {
+				if errors.Is(wErr, errUploadStopped) {
+					return errUploadStopped // waited for the client when stopped
+				}
 				return &uploadTunnelError{err: wErr}
 			}
 		}
@@ -213,22 +230,22 @@ func (s *Server) requestTimeoutMillis() int {
 // stays ahead of the public client still reaches it in bounded batches.
 const maxUnflushedStreamBytes = 64 << 10
 
-// responseAckBytes is how much a visitor receives between acknowledgements to
-// the client, so small events do not each cost a frame. The client lets every
-// response send well beyond this without one (minResponseShare there).
-const responseAckBytes = 64 << 10
-
 // writeStreamedResponseBody reads body chunks from the pending queue and
 // writes them to the HTTP response writer, flushing whenever the queue drains.
-// It returns true when the upstream stream completed normally; an
-// abort-terminated stream (client reported an upstream failure) returns
-// false so the caller can tear the public connection down rather than end
-// the truncated response as if it were complete.
-func (s *Server) writeStreamedResponseBody(w http.ResponseWriter, r *http.Request, pending *pendingRequest, chunkTimeout time.Duration) bool {
+// It returns nil when the upstream stream completed normally. After any error
+// the caller must tear the public connection down rather than end the
+// truncated response as if it were complete. An idleLimit above zero bounds
+// each wait for another chunk, unless the request body still makes progress.
+func (s *Server) writeStreamedResponseBody(w http.ResponseWriter, r *http.Request, pending *pendingRequest, idleLimit time.Duration) error {
 	bodyReady, doneCh := pending.bodyStream()
 	flusher, canFlush := w.(http.Flusher)
-	timer := timerpool.Acquire(chunkTimeout)
-	defer timerpool.Release(timer)
+	var timer *time.Timer
+	var idle <-chan time.Time
+	if idleLimit > 0 {
+		timer = timerpool.Acquire(idleLimit)
+		defer timerpool.Release(timer)
+		idle = timer.C
+	}
 	unflushed := 0
 	var consumed int64
 	consumedChunks := 0
@@ -236,7 +253,7 @@ func (s *Server) writeStreamedResponseBody(w http.ResponseWriter, r *http.Reques
 	for {
 		select {
 		case <-r.Context().Done():
-			return false // client disconnected
+			return context.Cause(r.Context()) // visitor gone or time limit
 		default:
 		}
 		chunk, done := pending.nextBodyChunk()
@@ -246,14 +263,14 @@ func (s *Server) writeStreamedResponseBody(w http.ResponseWriter, r *http.Reques
 			consumedChunks++
 			pending.releaseBodyChunk(chunk)
 			if wErr != nil {
-				return false
+				return wErr
 			}
 			unflushed += n
 			if canFlush && (unflushed >= maxUnflushedStreamBytes || !pending.hasQueuedBody()) {
 				flusher.Flush()
 				unflushed = 0
 			}
-			if consumed >= responseAckBytes {
+			if consumed >= streamflow.AckBytes {
 				pending.acknowledge(consumedChunks, consumed)
 				consumed, consumedChunks = 0, 0
 			}
@@ -261,27 +278,38 @@ func (s *Server) writeStreamedResponseBody(w http.ResponseWriter, r *http.Reques
 		}
 		if done {
 			if pending.wasAborted() {
-				return false // the caller cancels the request instead
+				return errResponseAborted // the caller cancels the request instead
 			}
 			pending.acknowledge(consumedChunks, consumed)
-			return true
+			return nil
 		}
 		// Time out only while waiting for another upstream chunk. A slow
 		// public Write/Flush must not expire an already buffered clean end.
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
 			}
+			timer.Reset(idleLimit)
 		}
-		timer.Reset(chunkTimeout)
-		select {
-		case <-bodyReady:
-		case <-doneCh:
-		case <-timer.C:
-			return false // chunk timeout
-		case <-r.Context().Done():
-			return false // client disconnected
+		since := time.Now()
+		for waiting := true; waiting; {
+			select {
+			case <-bodyReady:
+				waiting = false
+			case <-doneCh:
+				waiting = false
+			case <-idle:
+				left := pending.upload.left(since, idleLimit)
+				if left <= 0 {
+					return streamIdleLimit(idleLimit)
+				}
+				timer.Reset(left)
+			case <-r.Context().Done():
+				return context.Cause(r.Context())
+			}
 		}
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/koltyakov/expose/internal/domain"
 	"github.com/koltyakov/expose/internal/netutil"
 	"github.com/koltyakov/expose/internal/tunnelproto"
+	"github.com/koltyakov/expose/internal/tunneltransport"
 )
 
 func (s *Server) proxyPublicHTTPH3MultiStream(w http.ResponseWriter, r *http.Request, route domain.TunnelRoute, sess *session) {
@@ -27,6 +29,10 @@ func (s *Server) proxyPublicHTTPH3MultiStream(w http.ResponseWriter, r *http.Req
 
 	stream, err := sess.acquireH3Worker(r.Context(), s.cfg.RequestTimeout)
 	if err != nil {
+		if limit := limitHit(r); limit != nil {
+			s.rejectByLimit(w, r, limit)
+			return
+		}
 		http.Error(w, "tunnel unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -48,9 +54,14 @@ func (s *Server) proxyPublicHTTPH3MultiStream(w http.ResponseWriter, r *http.Req
 		// The response is complete. If only the upload's final tunnel frames
 		// remain, the peer may already have read them: let them finish and
 		// requeue the worker from the upload goroutine, instead of
-		// interrupting a successful upload. A stuck write fails at its
-		// deadline and the worker is closed.
+		// interrupting a successful upload. Nothing waits for these writes any
+		// more, so they get a deadline: a stuck one fails and the worker is
+		// closed.
+		if upload != nil {
+			_ = stream.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
+		}
 		if requeue && r.Context().Err() == nil && upload.handOff(func(completed bool) {
+			_ = stream.SetWriteDeadline(time.Time{})
 			if !completed || !sess.addH3Worker(stream) {
 				closeH3Stream(stream)
 			}
@@ -59,6 +70,7 @@ func (s *Server) proxyPublicHTTPH3MultiStream(w http.ResponseWriter, r *http.Req
 		}
 		upload.finish(false)
 		if requeue && upload.completed() && r.Context().Err() == nil {
+			_ = stream.SetWriteDeadline(time.Time{})
 			if !sess.addH3Worker(stream) {
 				closeH3Stream(stream)
 			}
@@ -75,21 +87,32 @@ func (s *Server) proxyPublicHTTPH3MultiStream(w http.ResponseWriter, r *http.Req
 
 	useV2 := sess.usesH3StreamV2()
 	writeMsg := func(msg tunnelproto.Message) error { return writeH3StreamJSON(stream, msg, useV2) }
-	// The worker stream has QUIC flow control of its own.
-	streamed, err := s.sendRequestHead(reqID, r, requestHeaders, 0, writeMsg)
+	// The worker stream has QUIC flow control of its own. Acknowledgements only
+	// tell that the application still takes the upload.
+	streamed, err := s.sendRequestHead(reqID, r, requestHeaders, bodyFlow{uploadAcks: true}, writeMsg)
 	if err != nil {
 		requeue = false
 		s.writeUploadFailure(w, r, err)
 		return
 	}
 
-	headerWait := &h3HeaderWait{stream: stream, timeout: s.cfg.RequestTimeout, armed: !streamed}
-	if streamed {
+	frames := &h3FrameWait{stream: stream}
+	if !streamed {
+		frames.timeout = s.cfg.RequestTimeout
+	} else {
 		// Upload in the background, so a response sent before the origin
 		// reads the whole body reaches the visitor at once. The response
 		// header timeout starts when the upload ends.
-		upload = s.startRequestUpload(w, r, reqID, writeMsg, func(payload []byte) error {
-			return writeH3StreamReqBody(stream, reqID, payload, useV2)
+		// These writes wait for the local application without a deadline. A
+		// reset of the worker ends them.
+		upload = s.startRequestUpload(w, r, reqID, func(msg tunnelproto.Message) error {
+			return writeH3StreamMessage(stream, msg, useV2)
+		}, func(payload []byte) error {
+			if err := writeH3StreamReqBody(stream, reqID, payload, useV2); err != nil {
+				return err
+			}
+			frames.restart()
+			return nil
 		}, func() {
 			// Abandon a blocked write. The worker is not reused after an
 			// interrupted upload.
@@ -98,14 +121,14 @@ func (s *Server) proxyPublicHTTPH3MultiStream(w http.ResponseWriter, r *http.Req
 		}, func(err error) {
 			switch {
 			case err == nil:
-				headerWait.arm()
+				frames.uploadEnded(s.cfg.RequestTimeout)
 			case errors.Is(err, errUploadStopped):
 			case isUploadTunnelError(err):
 				// A partly written frame cannot be continued. The peer may
 				// still have answered, as an older client does when the
 				// origin responds early and it resets the worker.
 				stream.CancelWrite(0)
-				headerWait.arm()
+				frames.uploadEnded(s.cfg.RequestTimeout)
 			default:
 				// The visitor's body failed: abandon the request.
 				cancelH3StreamIO(stream)
@@ -113,14 +136,23 @@ func (s *Server) proxyPublicHTTPH3MultiStream(w http.ResponseWriter, r *http.Req
 		})
 	}
 
-	msg, err := headerWait.read(useV2)
+	msg, err := frames.next(stream, useV2)
+	for err == nil && msg.Kind == tunnelproto.KindReqAck {
+		msg, err = frames.next(stream, useV2)
+	}
 	if err != nil || msg.Kind != tunnelproto.KindResponse || msg.Response == nil || msg.Response.ID != reqID {
 		requeue = false
-		if uploadErr := upload.failure(); uploadErr != nil {
+		uploadErr := upload.failure()
+		if limit := limitHit(r, uploadErr); limit != nil {
+			s.rejectByLimit(w, r, limit)
+			finishUploadAfterResponse(w, r, limit.status, upload)
+			return
+		}
+		if uploadErr != nil {
 			s.writeUploadFailure(w, r, uploadErr)
 			return
 		}
-		http.Error(w, "tunnel closed", http.StatusBadGateway)
+		writeH3HeaderFailure(w, err)
 		return
 	}
 	resp := msg.Response
@@ -140,6 +172,14 @@ func (s *Server) proxyPublicHTTPH3MultiStream(w http.ResponseWriter, r *http.Req
 		s.queueDomainTouch(route.Domain.ID)
 		return
 	}
+	if limit := s.responseOverLimit(r, resp); limit != nil {
+		if resp.Streamed {
+			requeue = false
+		}
+		s.rejectByLimit(w, r, limit)
+		finishUploadAfterResponse(w, r, limit.status, upload)
+		return
+	}
 	respHeaders := resp.Headers
 	netutil.RemoveHopByHopHeadersPreserveUpgrade(respHeaders)
 	stripUpstreamAltSvc(respHeaders)
@@ -153,16 +193,13 @@ func (s *Server) proxyPublicHTTPH3MultiStream(w http.ResponseWriter, r *http.Req
 
 	if resp.Streamed {
 		flushResponse(w)
-		ok, reusable := writeH3StreamedResponseBody(w, r, stream, s.cfg.RequestTimeout, useV2)
+		frames.startBody(s.cfg.StreamIdleTimeout)
+		reusable, err := writeH3StreamedResponseBody(s.limitResponseBody(w), r, frames, useV2)
 		if !reusable {
 			requeue = false
 		}
-		if !ok {
-			if r.Context().Err() == nil {
-				// The status and partial body already went out. Match the WS
-				// path: do not finish an unknown-length body as a clean EOF.
-				panic(http.ErrAbortHandler)
-			}
+		if err != nil {
+			s.abortCutResponse(r, err, upload.failure())
 			return
 		}
 	} else {
@@ -181,42 +218,80 @@ func (s *Server) proxyPublicHTTPH3MultiStream(w http.ResponseWriter, r *http.Req
 	s.queueDomainTouch(route.Domain.ID)
 }
 
-// h3HeaderWait reads the response header from a worker stream. While the
-// request body still uploads the read has no deadline; arm starts the
-// RequestTimeout once the upload ends. The upload goroutine may call arm while
-// the handler reads, so both sides use mu to keep a deadline from outliving
-// the read.
-type h3HeaderWait struct {
-	stream  *http3.Stream
-	timeout time.Duration
+// writeH3HeaderFailure answers a request that got no usable response header from
+// its worker stream. err is nil if the peer sent something else instead. Only a
+// missed read deadline means that the application was too slow. Checking for a
+// net.Error timeout would not do: a lost connection reports one as well.
+func writeH3HeaderFailure(w http.ResponseWriter, err error) {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		http.Error(w, "upstream timeout", http.StatusGatewayTimeout)
+		return
+	}
+	http.Error(w, "tunnel closed", http.StatusBadGateway)
+}
+
+// h3FrameWait reads response frames from a worker stream and bounds the wait for
+// each of them. While the request body still uploads there is no limit for the
+// response header; RequestTimeout starts once the upload ends. Between body
+// frames the operator's idle limit applies. Progress of the upload starts either
+// one over, because a slow application may still be busy with what was sent. The
+// upload goroutine changes the deadline while the handler reads, so both sides
+// use mu to keep a deadline from outliving the read.
+type h3FrameWait struct {
+	stream h3FrameReader
 
 	mu      sync.Mutex
-	armed   bool
+	timeout time.Duration // zero waits forever
 	reading bool
+	body    bool // the response header has arrived
 }
 
-func (h *h3HeaderWait) arm() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.armed = true
-	if h.reading && h.timeout > 0 {
-		_ = h.stream.SetReadDeadline(time.Now().Add(h.timeout))
+// uploadEnded starts the timeout for the response header, if that is still due.
+func (f *h3FrameWait) uploadEnded(timeout time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.body {
+		f.timeout = timeout
+		f.restartLocked()
 	}
 }
 
-func (h *h3HeaderWait) read(useV2 bool) (tunnelproto.Message, error) {
-	h.mu.Lock()
-	h.reading = true
-	if h.armed && h.timeout > 0 {
-		_ = h.stream.SetReadDeadline(time.Now().Add(h.timeout))
+// startBody sets the idle limit for the body frames that follow.
+func (f *h3FrameWait) startBody(idleLimit time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.body, f.timeout = true, idleLimit
+}
+
+func (f *h3FrameWait) restart() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.restartLocked()
+}
+
+func (f *h3FrameWait) restartLocked() {
+	if f.reading && f.timeout > 0 {
+		_ = f.stream.SetReadDeadline(time.Now().Add(f.timeout))
 	}
-	h.mu.Unlock()
-	msg, err := readH3StreamMessageFrom(h.stream, h.stream, 0, useV2)
-	h.mu.Lock()
-	h.reading = false
-	_ = h.stream.SetReadDeadline(time.Time{})
-	h.mu.Unlock()
-	return msg, err
+}
+
+// next reads one frame from src, which reads from the stream, possibly through
+// a buffer. The frame may be an acknowledgement of the upload. That needs no
+// handling: reading on starts the wait over.
+func (f *h3FrameWait) next(src io.Reader, useV2 bool) (tunnelproto.Message, error) {
+	f.mu.Lock()
+	f.reading = true
+	f.restartLocked()
+	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.reading = false
+		if f.timeout > 0 {
+			_ = f.stream.SetReadDeadline(time.Time{})
+		}
+	}()
+	return readH3StreamMessageFrom(f.stream, src, 0, useV2)
 }
 
 func (s *Server) handlePublicWebSocketH3MultiStream(w http.ResponseWriter, r *http.Request, route domain.TunnelRoute, sess *session) {
@@ -233,6 +308,10 @@ func (s *Server) handlePublicWebSocketH3MultiStream(w http.ResponseWriter, r *ht
 	streamID := s.nextWSStreamID()
 	stream, err := sess.acquireH3Worker(r.Context(), s.cfg.RequestTimeout)
 	if err != nil {
+		if limit := limitHit(r); limit != nil {
+			s.rejectByLimit(w, r, limit)
+			return
+		}
 		http.Error(w, "tunnel unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -269,9 +348,16 @@ func (s *Server) handlePublicWebSocketH3MultiStream(w http.ResponseWriter, r *ht
 		return
 	}
 
+	stopOpen := context.AfterFunc(r.Context(), func() { stream.CancelRead(0) })
 	msg, err := readH3StreamMessage(stream, s.cfg.RequestTimeout, sess.usesH3StreamV2())
+	if !stopOpen() {
+		if limit := limitHit(r); limit != nil {
+			s.rejectByLimit(w, r, limit)
+		}
+		return
+	}
 	if err != nil || msg.Kind != tunnelproto.KindWSOpenAck || msg.WSOpenAck == nil {
-		http.Error(w, "tunnel closed", http.StatusBadGateway)
+		writeH3HeaderFailure(w, err)
 		return
 	}
 	ack := msg.WSOpenAck
@@ -326,13 +412,9 @@ func (s *Server) handlePublicWebSocketH3MultiStream(w http.ResponseWriter, r *ht
 		for {
 			msgType, payload, err := publicConn.ReadMessage()
 			if err != nil {
-				code, text := websocket.CloseNormalClosure, ""
-				if ce, ok := errors.AsType[*websocket.CloseError](err); ok {
-					code, text = ce.Code, ce.Text
-				}
 				_ = writeStreamJSON(tunnelproto.Message{
 					Kind:    tunnelproto.KindWSClose,
-					WSClose: &tunnelproto.WSClose{ID: streamID, Code: code, Text: text},
+					WSClose: tunneltransport.WSReadClose(streamID, err),
 				})
 				return
 			}
@@ -378,6 +460,14 @@ func (s *Server) handlePublicWebSocketH3MultiStream(w http.ResponseWriter, r *ht
 
 	select {
 	case <-r.Context().Done():
+		if limit := limitHit(r); limit != nil {
+			s.recordCutByLimit(r, limit)
+			reason := limit.wsClose(streamID)
+			if writeStreamJSON(tunnelproto.Message{Kind: tunnelproto.KindWSClose, WSClose: reason}) == nil {
+				resetWrite = false
+			}
+			closeWSByLimit(publicConn, reason, readDone)
+		}
 	case <-readDone:
 		// The visitor side ended and its close notice was written; no
 		// goroutine writes the stream any more.
@@ -429,6 +519,11 @@ func writeH3StreamJSON(stream *http3.Stream, msg tunnelproto.Message, useV2 bool
 	}
 	_ = stream.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
 	defer func() { _ = stream.SetWriteDeadline(time.Time{}) }()
+	return writeH3StreamMessage(stream, msg, useV2)
+}
+
+// writeH3StreamMessage waits as long as the stream's flow control demands.
+func writeH3StreamMessage(stream *http3.Stream, msg tunnelproto.Message, useV2 bool) error {
 	if useV2 {
 		return tunnelproto.WriteStreamJSONV2(stream, msg)
 	}
@@ -447,12 +542,9 @@ func writeH3StreamWSData(stream *http3.Stream, streamID string, messageType int,
 	return tunnelproto.WriteStreamBinaryFrame(stream, tunnelproto.BinaryFrameWSData, streamID, messageType, payload)
 }
 
+// writeH3StreamReqBody waits as long as the local application needs to take
+// earlier chunks, which is what holds up the stream's flow control.
 func writeH3StreamReqBody(stream *http3.Stream, reqID string, payload []byte, useV2 bool) error {
-	if stream == nil {
-		return io.EOF
-	}
-	_ = stream.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
-	defer func() { _ = stream.SetWriteDeadline(time.Time{}) }()
 	if useV2 {
 		return tunnelproto.WriteStreamBinaryFrameV2(stream, tunnelproto.BinaryFrameReqBody, reqID, 0, payload)
 	}
@@ -462,22 +554,25 @@ func writeH3StreamReqBody(stream *http3.Stream, reqID string, payload []byte, us
 // writeH3StreamedResponseBody copies body frames from a worker stream to
 // the public response. Like the WS path, it flushes when no further frame
 // bytes are waiting (or every maxUnflushedStreamBytes), so chunks that arrive
-// together leave in one flush. reusable reports whether the worker stream
-// ended exactly at the end frame and may serve another request.
+// together leave in one flush. An idle limit set on frames bounds each wait
+// for another one. reusable reports whether the worker stream ended exactly at
+// the end frame and may serve another request.
 func writeH3StreamedResponseBody(
 	w http.ResponseWriter,
 	r *http.Request,
-	stream h3FrameReader,
-	chunkTimeout time.Duration,
+	frames *h3FrameWait,
 	useV2 bool,
-) (ok, reusable bool) {
+) (reusable bool, err error) {
 	flusher, canFlush := w.(http.Flusher)
-	src := bufio.NewReaderSize(stream, h3ResponseReadBuffer)
+	src := bufio.NewReaderSize(frames.stream, h3ResponseReadBuffer)
 	unflushed := 0
 	for {
-		msg, err := readH3StreamMessageFrom(stream, src, chunkTimeout, useV2)
+		msg, err := frames.next(src, useV2)
 		if err != nil {
-			return false, false
+			if frames.timeout > 0 && errors.Is(err, os.ErrDeadlineExceeded) {
+				err = streamIdleLimit(frames.timeout)
+			}
+			return false, err
 		}
 		switch msg.Kind {
 		case tunnelproto.KindRespBody:
@@ -489,13 +584,9 @@ func writeH3StreamedResponseBody(
 				n, wErr := w.Write(b)
 				tunnelproto.ReleaseBodyChunk(b)
 				if wErr != nil {
-					return false, false
+					return false, wErr
 				}
 				unflushed += n
-				if canFlush && (unflushed >= maxUnflushedStreamBytes || src.Buffered() == 0) {
-					flusher.Flush()
-					unflushed = 0
-				}
 			} else {
 				tunnelproto.ReleaseBodyChunk(b)
 			}
@@ -504,15 +595,21 @@ func writeH3StreamedResponseBody(
 				flusher.Flush()
 			}
 			if msg.BodyChunk != nil && msg.BodyChunk.Error != "" {
-				return false, false
+				return false, errResponseAborted
 			}
 			// Bytes read past the end frame belong to nobody; such a stream
 			// must not be reused.
-			return true, src.Buffered() == 0
+			return src.Buffered() == 0, nil
+		}
+		// Also after an acknowledgement, which may have been buffered behind
+		// the last chunk.
+		if canFlush && unflushed > 0 && (unflushed >= maxUnflushedStreamBytes || src.Buffered() == 0) {
+			flusher.Flush()
+			unflushed = 0
 		}
 		select {
 		case <-r.Context().Done():
-			return false, false
+			return false, context.Cause(r.Context())
 		default:
 		}
 	}

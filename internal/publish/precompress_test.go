@@ -83,6 +83,34 @@ func TestPrecompressWritesVariantsOutsideManifest(t *testing.T) {
 	}
 }
 
+// The server prepares uploads in a hidden directory. That name is its own and
+// must not count as a hidden path of the site.
+func TestPrecompressHiddenStagingDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), ".upload-123")
+	text := []byte(strings.Repeat("const value = 42;\n", 500))
+	for _, name := range []string{"index.html", "assets/app.js", ".hidden.js", ".private/app.js", "assets/.cache/app.js", "node_modules/app.js"} {
+		writeSiteFile(t, dir, name, text)
+	}
+	if err := Precompress(dir, "", 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]bool{
+		"index.html": true, "assets/app.js": true,
+		".hidden.js": false, ".private/app.js": false, "assets/.cache/app.js": false, "node_modules/app.js": false,
+	} {
+		if got := variantExists(dir, name); got != want {
+			t.Errorf("%s: variant exists = %v, want %v", name, got, want)
+		}
+	}
+	// A folder that a user wants to publish may not be hidden.
+	if _, err := Manifest(dir); err == nil {
+		t.Error("Manifest accepted a hidden folder")
+	}
+	if err := Archive(dir, io.Discard); err == nil {
+		t.Error("Archive accepted a hidden folder")
+	}
+}
+
 func TestPrecompressBudgetAndBaseReuse(t *testing.T) {
 	text := []byte(strings.Repeat("const value = 42;\n", 500))
 	base := t.TempDir()

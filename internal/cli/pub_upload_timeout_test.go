@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,6 +33,35 @@ func TestPubUploadHasNoClientDeadline(t *testing.T) {
 	}
 	if client.Timeout != 100*time.Millisecond {
 		t.Fatal("upload changed the shared management client timeout")
+	}
+}
+
+func TestPubIncrementalListingHasNoSizeOrTimeLimit(t *testing.T) {
+	root := t.TempDir()
+	writeIncrementalCLIFile(t, root, "index.html", "home")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			// Simulate hashing a cold revision, then a listing over 8 MiB.
+			time.Sleep(200 * time.Millisecond)
+			w.Header().Set("ETag", `"revision"`)
+			chunk := strings.Repeat(" ", 32<<10)
+			for range 256 {
+				_, _ = io.WriteString(w, chunk)
+			}
+			_ = json.NewEncoder(w).Encode([]domain.PublishedFile{{Path: "removed", Checksum: strings.Repeat("a", 64)}})
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		_ = json.NewEncoder(w).Encode(domain.PublishedSite{ID: "site_test", Hostname: "docs.example.com"})
+	}))
+	defer server.Close()
+	client := server.Client()
+	client.Timeout = 50 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	result, err := uploadPublishedSite(ctx, client, pubUploadOptions{Folder: root, Endpoint: server.URL})
+	if err != nil || !result.Uploaded || result.Diff.Deleted != 1 || client.Timeout != 50*time.Millisecond {
+		t.Fatalf("large listing: %+v, timeout %s, %v", result, client.Timeout, err)
 	}
 }
 

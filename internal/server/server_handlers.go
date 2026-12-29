@@ -166,7 +166,7 @@ func (s *Server) handlePublic(w http.ResponseWriter, r *http.Request) {
 	}
 
 	host := normalizeHost(r.Host)
-	if s.serveBypass(w, r, host) {
+	if s.serveBypass(w, r, host) || s.rejectSlowBody(w, r) {
 		return
 	}
 	if !s.allowPublicRouteLookup(host, r) {
@@ -207,6 +207,11 @@ func (s *Server) handlePublic(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizePublicRequest(w, r, route) {
 		return
 	}
+	r, done, ok := s.limitPublicRequest(w, r)
+	if !ok {
+		return
+	}
+	defer done()
 
 	if websocket.IsWebSocketUpgrade(r) {
 		if sess.hasH3MultiStream() {
@@ -286,7 +291,9 @@ func (s *Server) handlePublicWebSocket(w http.ResponseWriter, r *http.Request, r
 
 	ack, status, msg := s.waitForPublicWSOpenAck(r, timer, stream)
 	if ack == nil {
-		if msg != "" {
+		if limit := limitHit(r); limit != nil {
+			s.rejectByLimit(w, r, limit)
+		} else if msg != "" {
 			http.Error(w, msg, status)
 		}
 		return
@@ -330,6 +337,11 @@ func (s *Server) handlePublicWebSocket(w http.ResponseWriter, r *http.Request, r
 
 	select {
 	case <-r.Context().Done():
+		if limit := limitHit(r); limit != nil {
+			s.recordCutByLimit(r, limit)
+			peerClose = limit.wsClose(streamID)
+			closeWSByLimit(publicConn, peerClose, readDone)
+		}
 	case reason := <-readDone:
 		if reason != nil {
 			peerClose = reason

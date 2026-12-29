@@ -24,6 +24,13 @@ type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 // addTunnel connects another WebSocket tunnel to the server of h.
 func (h *endToEndTunnel) addTunnel(t *testing.T, name string, handler http.Handler, dial dialFunc) {
 	t.Helper()
+	h.addTunnelWithHeader(t, name, handler, dial, sharedConnectHeader)
+}
+
+// addTunnelWithHeader lets a test connect like an older client, which sends
+// only connectAuthHeader.
+func (h *endToEndTunnel) addTunnelWithHeader(t *testing.T, name string, handler http.Handler, dial dialFunc, header func(token string) http.Header) {
+	t.Helper()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/ready" {
 			handler.ServeHTTP(w, r)
@@ -47,7 +54,7 @@ func (h *endToEndTunnel) addTunnel(t *testing.T, name string, handler http.Handl
 	tlsConfig := public.TLSClientConfig.Clone()
 	tlsConfig.NextProtos = nil
 	dialer := websocket.Dialer{NetDialContext: dial, TLSClientConfig: tlsConfig, HandshakeTimeout: 5 * time.Second, ReadBufferSize: tunnelWSBufferSize, WriteBufferSize: tunnelWSWriteBufferSize, WriteBufferPool: wsWriteBufferPool}
-	conn, _, err := dialer.DialContext(t.Context(), dialURL, connectAuthHeader(token))
+	conn, _, err := dialer.DialContext(t.Context(), dialURL, header(token))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,8 +213,9 @@ func TestTunnelEndToEndStalledLinkKeepsTunnel(t *testing.T) {
 	}
 }
 
-// The client cancels a request whose upload the local app does not read. The
-// visitor must hear about it at once, not after the request timeout.
+// Without upload flow control, as with an older client or server, the client
+// cancels a request whose upload the local app does not read. The visitor must
+// hear about it at once, not after the request timeout.
 func TestTunnelEndToEndAbandonedRequestEndsAtOnce(t *testing.T) {
 	const timeout = 15 * time.Second
 	for _, responding := range []bool{false, true} {
@@ -216,7 +224,7 @@ func TestTunnelEndToEndAbandonedRequestEndsAtOnce(t *testing.T) {
 			defer cancel()
 			h := newEndToEndTunnel(t, "ws", servePattern, timeout)
 			h.client.Timeout = 0
-			h.addTunnel(t, "duplex", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h.addTunnelWithHeader(t, "duplex", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if !responding {
 					<-ctx.Done() // r.Context() ignores a disconnect while the body is unread
 					return
@@ -227,7 +235,7 @@ func TestTunnelEndToEndAbandonedRequestEndsAtOnce(t *testing.T) {
 						return
 					}
 				}
-			}), nil)
+			}), nil, connectAuthHeader)
 			started := time.Now()
 			resp, err := h.do(ctx, http.MethodPost, "duplex", "/", io.LimitReader(&patternReader{}, 1<<40))
 			if err == nil {

@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,7 +15,7 @@ import (
 	"github.com/koltyakov/expose/internal/tunneltransport"
 )
 
-type bufferedFrameStream struct{ *bytes.Reader }
+type bufferedFrameStream struct{ io.Reader }
 
 func (bufferedFrameStream) SetReadDeadline(time.Time) error { return nil }
 
@@ -44,9 +45,9 @@ func TestH3StreamedBodyBatchesQueuedChunks(t *testing.T) {
 	chunks := []string{"a", "b", "c", "d", "e"}
 	w := &countingFlushRecorder{ResponseRecorder: httptest.NewRecorder()}
 	r := httptest.NewRequest(http.MethodGet, "/", nil)
-	ok, reusable := writeH3StreamedResponseBody(w, r, bufferedFrameStream{encodeH3BodyFrames(t, chunks, nil)}, time.Second, false)
-	if !ok || !reusable {
-		t.Fatalf("ok=%v reusable=%v", ok, reusable)
+	reusable, err := writeH3StreamedResponseBody(w, r, &h3FrameWait{stream: bufferedFrameStream{encodeH3BodyFrames(t, chunks, nil)}, timeout: time.Second}, false)
+	if err != nil || !reusable {
+		t.Fatalf("err=%v reusable=%v", err, reusable)
 	}
 	if got := w.Body.String(); got != strings.Join(chunks, "") {
 		t.Fatalf("body = %q", got)
@@ -58,12 +59,38 @@ func TestH3StreamedBodyBatchesQueuedChunks(t *testing.T) {
 	}
 }
 
+// An acknowledgement of the upload may arrive right behind a chunk. It must not
+// hold that back until the next chunk.
+func TestH3StreamedBodyFlushesChunkBeforeAcknowledgement(t *testing.T) {
+	var received bytes.Buffer
+	if err := tunnelproto.WriteStreamBinaryFrame(&received, tunnelproto.BinaryFrameRespBody, "req", 0, []byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tunnelproto.WriteStreamJSON(&received, tunnelproto.Message{Kind: tunnelproto.KindReqAck, ReqAck: &tunnelproto.RequestAck{ID: "req"}}); err != nil {
+		t.Fatal(err)
+	}
+	w := &countingFlushRecorder{ResponseRecorder: httptest.NewRecorder()}
+	flushes := -1
+	stream := io.MultiReader(&received, readerFunc(func([]byte) (int, error) {
+		flushes = w.flushes // a real stream would block here
+		return 0, io.EOF
+	}))
+	_, err := writeH3StreamedResponseBody(w, httptest.NewRequest(http.MethodGet, "/", nil), &h3FrameWait{stream: bufferedFrameStream{stream}}, false)
+	if !errors.Is(err, io.EOF) || flushes != 1 || w.Body.String() != "a" {
+		t.Fatalf("flushes before waiting = %d, body %q, err %v", flushes, w.Body.String(), err)
+	}
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
 func TestH3StreamedBodyNotReusableWithTrailingBytes(t *testing.T) {
 	w := &countingFlushRecorder{ResponseRecorder: httptest.NewRecorder()}
 	r := httptest.NewRequest(http.MethodGet, "/", nil)
-	ok, reusable := writeH3StreamedResponseBody(w, r, bufferedFrameStream{encodeH3BodyFrames(t, []string{"a"}, []byte("junk"))}, time.Second, false)
-	if !ok || reusable {
-		t.Fatalf("ok=%v reusable=%v; a stream with unread bytes must not be reused", ok, reusable)
+	reusable, err := writeH3StreamedResponseBody(w, r, &h3FrameWait{stream: bufferedFrameStream{encodeH3BodyFrames(t, []string{"a"}, []byte("junk"))}, timeout: time.Second}, false)
+	if err != nil || reusable {
+		t.Fatalf("err=%v reusable=%v; a stream with unread bytes must not be reused", err, reusable)
 	}
 }
 

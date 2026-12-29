@@ -173,7 +173,7 @@ func TestPendingResponseCleanEndDrainsPastWriteDelay(t *testing.T) {
 	const timeout = 20 * time.Millisecond
 	go func() {
 		finished <- (&Server{}).writeStreamedResponseBody(w,
-			httptest.NewRequest(http.MethodGet, "/", nil), pending, timeout)
+			httptest.NewRequest(http.MethodGet, "/", nil), pending, timeout) == nil
 	}()
 	select {
 	case <-w.entered:
@@ -223,7 +223,7 @@ func TestPendingResponseAbortReleasesOnlyQueuedChunks(t *testing.T) {
 			finished := make(chan bool, 1)
 			go func() {
 				finished <- (&Server{}).writeStreamedResponseBody(w,
-					httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil), pending, time.Second)
+					httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil), pending, time.Second) == nil
 			}()
 			select {
 			case <-w.entered:
@@ -272,8 +272,8 @@ func TestStreamedResponseFlushesQueuedChunksTogether(t *testing.T) {
 
 	rec := &flushCountingRecorder{ResponseRecorder: httptest.NewRecorder()}
 	srv := &Server{}
-	if !srv.writeStreamedResponseBody(rec, httptest.NewRequest(http.MethodGet, "/", nil), pending, time.Second) {
-		t.Fatal("clean stream reported failure")
+	if err := srv.writeStreamedResponseBody(rec, httptest.NewRequest(http.MethodGet, "/", nil), pending, time.Second); err != nil {
+		t.Fatalf("clean stream reported failure: %v", err)
 	}
 	if got, want := rec.Body.String(), "chunk-0;chunk-1;chunk-2;chunk-3;chunk-4;"; got != want {
 		t.Fatalf("body = %q, want %q", got, want)
@@ -295,7 +295,7 @@ func TestStreamedResponseFlushesEachChunkThatArrivesAlone(t *testing.T) {
 	writer := &notifyingFlushRecorder{flushCountingRecorder: rec, flushed: flushed}
 	done := make(chan bool, 1)
 	go func() {
-		done <- (&Server{}).writeStreamedResponseBody(writer, httptest.NewRequest(http.MethodGet, "/", nil), pending, time.Second)
+		done <- (&Server{}).writeStreamedResponseBody(writer, httptest.NewRequest(http.MethodGet, "/", nil), pending, time.Second) == nil
 	}()
 	for i := range 3 {
 		if err := pending.sendBody(fmt.Appendf(make([]byte, 0, 64), "event-%d;", i)); err != nil {

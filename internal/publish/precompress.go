@@ -4,7 +4,6 @@ import (
 	"compress/gzip"
 	"errors"
 	"io"
-	"math"
 	"mime"
 	"net/http"
 	"os"
@@ -68,14 +67,17 @@ func precompressedName(name string) string {
 // reuses the base publication's variant instead of being compressed again.
 // Variants that save less than 10% are dropped, and their total size is
 // bounded by maxBytes, so a publication uses at most twice its file budget.
+//
+// The caller chose dir, so unlike a user's folder it may have a hidden name.
+// Blocked paths inside it are still skipped.
 func Precompress(dir, baseDir string, maxBytes int64) error {
-	root, err := openArchiveRoot(dir)
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = root.Close() }()
 	var names []string
-	if _, err := walkPublicFiles(root, nil, math.MaxInt64, func(name string, info os.FileInfo) {
+	if _, err := walkPublicFiles(root, nil, func(name string, info os.FileInfo) {
 		if info.Size() >= precompressMinBytes && compressibleType(name) != "" {
 			names = append(names, name)
 		}
@@ -103,8 +105,8 @@ func precompressFile(dir, baseDir, name string) (int64, error) {
 		return 0, err
 	}
 	if baseDir != "" {
-		if size, ok := reusePrecompressed(src, baseDir, name, dst); ok {
-			return size, nil
+		if size, ok, err := reusePrecompressed(src, baseDir, name, dst); ok || IsStorageFull(err) {
+			return size, err
 		}
 	}
 	in, err := os.Open(src)
@@ -136,24 +138,24 @@ func precompressFile(dir, baseDir, name string) (int64, error) {
 
 // reusePrecompressed links the base variant when src is the same file as the
 // base publication's copy.
-func reusePrecompressed(src, baseDir, name, dst string) (int64, bool) {
+func reusePrecompressed(src, baseDir, name, dst string) (int64, bool, error) {
 	current, err := os.Stat(src)
 	if err != nil {
-		return 0, false
+		return 0, false, err
 	}
 	previous, err := os.Stat(filepath.Join(baseDir, filepath.FromSlash(name)))
 	if err != nil || !os.SameFile(current, previous) {
-		return 0, false
+		return 0, false, err
 	}
 	variant := filepath.Join(baseDir, filepath.FromSlash(precompressedName(name)))
 	info, err := os.Lstat(variant)
 	if err != nil || !info.Mode().IsRegular() {
-		return 0, false
+		return 0, false, err
 	}
-	if os.Link(variant, dst) != nil {
-		return 0, false
+	if err := os.Link(variant, dst); err != nil {
+		return 0, false, err
 	}
-	return info.Size(), true
+	return info.Size(), true, nil
 }
 
 type countingWriter struct {

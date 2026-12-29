@@ -78,7 +78,8 @@ Environment Variables:
   EXPOSE_WAF_IGNORE_PATHS  Comma-separated URL prefixes ignored by the WAF sensitive-file rule
   EXPOSE_TLS_MODE         TLS mode: auto|dynamic|wildcard (default: auto)
   EXPOSE_PUBLISH_DIR      Published site storage directory (default: <db path>.sites)
-  EXPOSE_PUBLISH_MAX_BYTES  Maximum extracted bytes per published site (default: 10485760)
+  EXPOSE_PUBLISH_MAX_BYTES  Maximum extracted bytes per published site (default: 0, unlimited)
+  EXPOSE_PUBLISH_MAX_FILES  Maximum files per published site, including explicit archive directories (default: 20000; 0 = unlimited)
   EXPOSE_PUBLISH_UPLOAD_IDLE_TIMEOUT  Site upload read inactivity timeout (default: 30s)
   EXPOSE_PUBLISH_MAX_CONCURRENT_UPLOADS  Active site uploads globally (default: 8)
   EXPOSE_PUBLISH_MAX_CONCURRENT_UPLOADS_PER_KEY  Active site uploads per API key (default: 2)

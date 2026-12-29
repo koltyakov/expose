@@ -272,6 +272,24 @@ type siteDeadlineWriter struct {
 	readDeadlines, writeDeadlines []time.Time
 }
 
+func TestSiteFileListingUsesPerWriteDeadlines(t *testing.T) {
+	srv, _ := newIncrementalTestServer(t)
+	site := publishRecoveryTestSite(t, srv, "docs", "home")
+	data := []byte("[]" + strings.Repeat(" ", 128<<10))
+	srv.siteManifests.put(site.StorageID(), siteManifestEntry{data: data})
+	w := &siteDeadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+	r := httptest.NewRequest("GET", serviceapi.Sites+"/files?domain=docs", nil)
+	r.Header.Set("Authorization", "Bearer owner")
+	srv.httpHandler().ServeHTTP(w, r)
+	if w.Code != http.StatusOK || !bytes.Equal(data, w.Body.Bytes()) {
+		t.Fatalf("incomplete file listing: status %d, length %d", w.Code, w.Body.Len())
+	}
+	deadlines := w.writeDeadlines
+	if len(deadlines) < 8 || !deadlines[0].IsZero() || deadlines[len(deadlines)-1].IsZero() {
+		t.Fatalf("missing per-write deadlines: %v", deadlines)
+	}
+}
+
 func (w *siteDeadlineWriter) SetReadDeadline(deadline time.Time) error {
 	w.readDeadlines = append(w.readDeadlines, deadline)
 	return nil

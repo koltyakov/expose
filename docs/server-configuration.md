@@ -35,7 +35,8 @@ Every setting can be provided as a CLI flag or environment variable. Environment
 | -                         | `EXPOSE_PPROF_ALLOW_REMOTE`      | `false`       | Allow an unauthenticated pprof listener on a non-loopback address |
 | `--db`                    | `EXPOSE_DB_PATH`                 | `./expose.db` | SQLite database path                                           |
 | `--publish-dir`           | `EXPOSE_PUBLISH_DIR`             | `<db path>.sites` | Storage directory for published static sites                 |
-| `--publish-max-bytes`     | `EXPOSE_PUBLISH_MAX_BYTES`       | `10485760` | Maximum total extracted size per published site, in bytes, default 10 MiB |
+| `--publish-max-bytes`     | `EXPOSE_PUBLISH_MAX_BYTES`       | `0` | Total extracted bytes per site, including reused files. `0` means unlimited. [Set a limit on shared servers](publishing.md#publishing-limits) |
+| `--publish-max-files`     | `EXPOSE_PUBLISH_MAX_FILES`       | `20000` | Files per site, including explicit archive directories. `0` means unlimited |
 | `--publish-upload-idle-timeout` | `EXPOSE_PUBLISH_UPLOAD_IDLE_TIMEOUT` | `30s` | Maximum wait for progress on a site upload body read |
 | `--publish-max-concurrent-uploads` | `EXPOSE_PUBLISH_MAX_CONCURRENT_UPLOADS` | `8` | Maximum active site uploads across all API keys |
 | `--publish-max-concurrent-uploads-per-key` | `EXPOSE_PUBLISH_MAX_CONCURRENT_UPLOADS_PER_KEY` | `2` | Maximum active site uploads per API key |
@@ -60,7 +61,11 @@ Every setting can be provided as a CLI flag or environment variable. Environment
 | -                         | `EXPOSE_MAX_PENDING_PER_TUNNEL`  | `128`         | Max in-flight public HTTP requests per active tunnel           |
 | `--max-queued-response-bytes` | `EXPOSE_MAX_QUEUED_RESPONSE_BYTES` | `134217728` | Global retained HTTP body queue capacity for multiplexed tunnels, 128 MiB |
 | `--max-queued-response-bytes-per-tunnel` | `EXPOSE_MAX_QUEUED_RESPONSE_BYTES_PER_TUNNEL` | `33554432` | Per-tunnel retained HTTP body queue capacity, 32 MiB. Up to half of it paces downloads |
-| `--request-timeout` | `EXPOSE_REQUEST_TIMEOUT` | `30s` | Request read, tunnel queue/header wait, and upstream inactivity timeout |
+| `--max-request-bytes` | `EXPOSE_MAX_REQUEST_BYTES` | `0` | Body bytes of one tunneled request. `0` means unlimited. See [transfer limits](#transfer-limits) |
+| `--max-response-bytes` | `EXPOSE_MAX_RESPONSE_BYTES` | `0` | Body bytes of one tunneled response. `0` means unlimited |
+| `--max-stream-duration` | `EXPOSE_MAX_STREAM_DURATION` | `0` | Total time for one tunneled request with its response, or one WebSocket. `0` means unlimited |
+| `--stream-idle-timeout` | `EXPOSE_STREAM_IDLE_TIMEOUT` | `0` | Longest pause after the response has started, with no data moving in either direction. `0` means unlimited |
+| `--request-timeout` | `EXPOSE_REQUEST_TIMEOUT` | `30s` | Timeout for each request body read, the tunnel queue, and response headers. Does not limit a response in progress |
 | `--https-write-timeout` | `EXPOSE_HTTPS_WRITE_TIMEOUT` | `60s` | Maximum duration of one public response write or flush |
 | -                         | `EXPOSE_PUBLIC_RATE_LIMIT_RPS`   | `0`           | Optional public request rate limit per hostname+client IP      |
 | -                         | `EXPOSE_PUBLIC_RATE_LIMIT_BURST` | `0`           | Burst for the public request limit (`0` auto-derives from RPS) |
@@ -69,6 +74,41 @@ Every setting can be provided as a CLI flag or environment variable. Environment
 | -                         | `EXPOSE_ROUTE_CACHE_TTL`         | `1m`          | Positive hostname route cache TTL before DB revalidation       |
 | -                         | `EXPOSE_WAF_COUNTER_RETENTION`   | `1h`          | Retention window for in-memory per-host WAF counters           |
 | -                         | `EXPOSE_AUTOUPDATE`              | `false`       | Enable automatic self-update (`true`/`1`/`yes`)                |
+
+### Transfer limits
+
+By default, expose does not limit how large a tunneled upload or download is, how long it takes, or how long an event stream stays quiet. If you run a server for other people, for example as a hosted service, set the limits you need:
+
+```bash
+EXPOSE_MAX_REQUEST_BYTES=1073741824
+EXPOSE_MAX_RESPONSE_BYTES=5368709120
+EXPOSE_MAX_STREAM_DURATION=6h
+EXPOSE_STREAM_IDLE_TIMEOUT=10m
+EXPOSE_PUBLISH_MAX_BYTES=104857600
+```
+
+Each limit applies to one transfer and to every tunnel on the server. There are no per-key limits or quotas over time. The last one covers [published sites](publishing.md#publishing-limits), which are also limited to 20,000 files by default.
+
+| Limit hit | Before the response starts | After it has started |
+| --- | --- | --- |
+| Request size | `413`, `request-size-limit` | Aborts the transfer |
+| Response size | `502`, `response-size-limit` | Aborts the transfer |
+| Stream duration | `504`, `stream-duration-limit` | Aborts the transfer, or closes the WebSocket with code `1008` |
+| Stream idle | Not applicable, `EXPOSE_REQUEST_TIMEOUT` covers this wait | Aborts the transfer |
+
+- The reason is in the `X-Expose-Error` header and the response body names the limit. There is no `Retry-After`, because the same request would fail again.
+- An aborted transfer always looks like an error to the visitor, never like a complete file.
+- A request with a `Content-Length` above the limit is rejected before the local application sees it. Without `Content-Length`, the server counts bytes as they arrive, so the application may already have received part of the body.
+- A compressed body counts with its compressed size. Headers and WebSocket messages do not count.
+- The duration counts from the start of the request. It includes the time to send the body, WAF inspection, and the wait for the application.
+- The idle timeout starts with the response. Upload data that the application takes counts as activity, so a response may wait for a long upload to finish.
+- Browsers reconnect a server-sent event stream by themselves after a duration or idle limit.
+- The idle timeout also applies to [server-local services](#server-local-services). The other limits do not.
+- The server logs every kind of hit with its reason, sampled as described below, and counts all of them in `expose_limit_hits_total{reason="..."}`. Rejected publications count there too, as `publish-size-limit`, `publish-file-limit`, and `storage-full`.
+
+Without an idle timeout, a response from an application that hangs keeps one of the tunnel's request slots until the visitor disconnects. There are 128 of them (`EXPOSE_MAX_PENDING_PER_TUNNEL`), and once they are used up, new requests to that tunnel fail with `503`. Set `EXPOSE_STREAM_IDLE_TIMEOUT` if that can happen to you.
+
+Quiet responses and slowly read uploads need a client and a server newer than v0.34.0. If either one is older, a response is cut after `EXPOSE_REQUEST_TIMEOUT` without data. See [Upgrading](upgrading.md#some-fixes-need-both-sides).
 
 ### Public request rejection diagnostics
 
@@ -87,9 +127,13 @@ Expose-generated public admission failures include an `X-Expose-Error` header:
 | `route-lookup-rate-limit` | `429` | Uncached route lookups from this client IP are throttled |
 | `concurrency-limit` | `503` | A tunnel or server-local route has reached its in-flight cap |
 | `backpressure` | `503` | The tunnel transport cannot accept the request |
+| `request-size-limit` | `413` | The request body exceeds `EXPOSE_MAX_REQUEST_BYTES` |
+| `response-size-limit` | `502` | The response body exceeds `EXPOSE_MAX_RESPONSE_BYTES` |
+| `stream-duration-limit` | `504` | The request exceeds `EXPOSE_MAX_STREAM_DURATION` |
 
 Rate, concurrency, and backpressure rejections send `Cache-Control: no-store`
-and `Retry-After: 1`. They produce structured `public request rejected` logs
+and `Retry-After: 1`. Limit rejections send only `Cache-Control: no-store`.
+They all produce structured `public request rejected` logs
 with the reason, status, hostname, method, path, and resolved client IP. Query
 strings, cookies, and authorization headers are omitted. Logs allow five initial
 entries per reason and then one per second, server-wide, to bound overload log
@@ -131,7 +175,7 @@ For explicit partitions, for example, use `{"subdomain":"control","port":7330,"m
 
 The private diagnostics listener's metrics include `expose_bypass_in_flight` and `expose_bypass_limit` by configured route and class, active upgrades, pending upgrade handshakes, rejections by fixed reason, upstream header duration totals, and completed upgrade lifetime totals. Existing tunnel metrics retain their tunnel-only meaning. No request paths, identities, or credentials become metric labels. Server shutdown rejects new bypass admission, closes tracked upstream upgrades and idle upstream sockets, and waits boundedly for proxy handlers, including hijacked frontend connections.
 
-HTTP bodies stream without a total-size cap, and WebSocket upgrades are supported. Each blocked upstream response-body read is limited by `EXPOSE_REQUEST_TIMEOUT` (30 seconds by default), so stalled responses release their in-flight slots. Active streams may exceed that duration; the body inactivity timeout does not apply to upgraded WebSockets. The public hostname, path, query, application credentials, and application cookies reach the service. Expose's access cookie does not. The `/_expose/v1` service namespace and health endpoint keep their existing behavior, including WAF inspection of service API requests even on a route with `disable_waf`.
+HTTP bodies stream without a total-size cap, and WebSocket upgrades are supported. `EXPOSE_REQUEST_TIMEOUT` (30 seconds by default) limits the wait for response headers. A response that stalls after its headers keeps its in-flight slot until the visitor disconnects, unless you set `EXPOSE_STREAM_IDLE_TIMEOUT`. That timeout does not apply to upgraded WebSockets. The public hostname, path, query, application credentials, and application cookies reach the service. Expose's access cookie does not. The `/_expose/v1` service namespace and health endpoint keep their existing behavior, including WAF inspection of service API requests even on a route with `disable_waf`.
 
 Bypasses and their security opt-outs are server-only. Clients cannot create, change, or claim them. `expose http`, `expose static`, and `expose pub` receive the usual hostname-in-use conflict for a reserved name, even when the local service is offline. Unknown configuration fields and duplicate subdomains cause a startup error.
 
@@ -143,9 +187,9 @@ WebRTC signaling services can use a bypass for their HTTP and WebSocket endpoint
 
 For the separate optional WebRTC TURN service, see [TURN relay](turn-relay.md). TURN listeners and relay allocation ports must be reachable independently of the HTTP tunnel.
 
-Tunneled HTTP uploads and downloads have no total-body size limit. Large bodies stream through bounded buffers on both WebSocket and HTTP/3 transports, including chunked requests without `Content-Length`. The upstream application can enforce its own upload limit. WAF inspection remains bounded by `EXPOSE_WAF_BODY_INSPECT_LIMIT`; registration and static-site publishing keep their separate request and extracted-size limits. `EXPOSE_PUBLISH_MAX_BYTES` applies only to server-hosted static sites, not tunneled uploads.
+Tunneled HTTP uploads and downloads have no total-body size limit unless you [set one](#transfer-limits). Large bodies stream through bounded buffers on both WebSocket and HTTP/3 transports, including chunked requests without `Content-Length`. The upstream application can enforce its own upload limit. WAF inspection remains bounded by `EXPOSE_WAF_BODY_INSPECT_LIMIT`; registration requests keep their own size limit. `EXPOSE_PUBLISH_MAX_BYTES` applies only to server-hosted static sites, not tunneled uploads.
 
-Active transfers may outlive `EXPOSE_REQUEST_TIMEOUT`. It bounds request-body inactivity, tunnel worker/response-header waits, and each stalled local response-body read. Queue waits use the same timeout. Public writes and flushes use `EXPOSE_HTTPS_WRITE_TIMEOUT` per operation, so active SSE streams and downloads do not expire at an absolute write deadline. Upgraded WebSockets keep their existing transport deadlines. Service API endpoints retain ordinary request deadlines, with separate handling for authenticated publication uploads.
+Transfers may outlive `EXPOSE_REQUEST_TIMEOUT`. It bounds request-body inactivity, queue waits, and tunnel worker/response-header waits. The header wait starts over whenever the local application takes more of the upload, so only an upload that it stops reading times out. The client cannot see what sits in the operating system's socket buffers, up to about 1.5 MiB. An application that reads less than roughly 50 KiB/s can therefore still time out at the default 30 seconds, and needs a longer `EXPOSE_REQUEST_TIMEOUT`. Once the response has started, it may pause for as long as `EXPOSE_STREAM_IDLE_TIMEOUT` allows, by default forever. Public writes and flushes use `EXPOSE_HTTPS_WRITE_TIMEOUT` per operation, so active SSE streams and downloads do not expire at an absolute write deadline. Upgraded WebSockets keep their existing transport deadlines. Service API endpoints retain ordinary request deadlines, with separate handling for authenticated publication uploads.
 
 On WebSocket and HTTP/3 compatibility tunnels, the two queued-response byte settings bound retained streamed HTTP body buffers waiting for public consumers. They account for each slice's full capacity, including pooled spare capacity, and release reservations on consumption, cancellation, and disconnect. Exhausting either limit aborts the affected transfer; it does not enlarge queues or block unrelated response dispatch. Clients that support [response flow control](architecture-overview.md#response-flow-control) slow down before that happens. Budgets below 4 MiB turn flow control off. Dedicated multi-stream HTTP/3 workers use QUIC flow control instead. These budgets are not process-memory limits and do not cover inline responses, application WebSocket queues, or transport buffers. Both settings must be positive. A per-tunnel limit above the global limit is still constrained by the global limit.
 
@@ -283,6 +327,8 @@ listener on loopback or restrict it at the network boundary.
 
 Response queue metrics include `expose_response_queue_bytes`,
 `expose_response_queue_limit_bytes`, and `expose_response_queue_rejects_total`.
+`expose_limit_hits_total{reason="..."}` counts transfers that hit a
+[transfer limit](#transfer-limits).
 The rejection counter includes both full per-request body queues and exhausted
 byte budgets. `expose_rate_limiter_buckets{limiter="..."}` reports how many client
 buckets each rate limiter holds (each shard is capped, so a flood of distinct

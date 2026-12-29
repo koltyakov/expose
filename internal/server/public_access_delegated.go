@@ -238,7 +238,7 @@ func (s *Server) authorizeDelegatedAccess(w http.ResponseWriter, r *http.Request
 func (s *Server) prepareDelegatedLogin(w http.ResponseWriter, r *http.Request, route domain.TunnelRoute, scope delegatedAccessScope) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, maxPublicAccessFormBytes)
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid access form submission", http.StatusBadRequest)
+		s.rejectAccessForm(w, r, err)
 		return false
 	}
 	// Only the POST body supplies credentials. Do not accept query-string secrets.

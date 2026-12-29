@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"strings"
 
@@ -24,7 +23,7 @@ func FileTotals(dir string) (int, int64, error) {
 	}
 	defer func() { _ = root.Close() }()
 	count := 0
-	total, err := walkPublicFiles(root, nil, 0, func(string, os.FileInfo) { count++ })
+	total, err := walkPublicFiles(root, nil, func(string, os.FileInfo) { count++ })
 	if err != nil {
 		return 0, 0, err
 	}
@@ -40,7 +39,7 @@ func FileSnapshot(dir string) (map[string]os.FileInfo, error) {
 	}
 	defer func() { _ = root.Close() }()
 	files := make(map[string]os.FileInfo)
-	_, err = walkPublicFiles(root, nil, math.MaxInt64, func(name string, info os.FileInfo) {
+	_, err = walkPublicFiles(root, nil, func(name string, info os.FileInfo) {
 		files[name] = info
 	})
 	if err != nil {
@@ -77,7 +76,7 @@ func Manifest(dir string) ([]domain.PublishedFile, error) {
 		}
 		files = append(files, domain.PublishedFile{Path: name, Checksum: hex.EncodeToString(h.Sum(nil)), Size: n})
 	}
-	if err := validateManifest(files, math.MaxInt64, true); err != nil {
+	if err := validateManifest(files, Limits{}, true); err != nil {
 		return nil, err
 	}
 	return files, nil
@@ -107,54 +106,73 @@ func openRegularFile(root *os.Root, name string) (*os.File, os.FileInfo, error) 
 	return f, info, nil
 }
 
-func validateManifest(files []domain.PublishedFile, maxBytes int64, requireIndex bool) error {
-	if maxBytes <= 0 {
-		return fmt.Errorf("extracted size limit must be positive")
+func validateManifest(files []domain.PublishedFile, limits Limits, requireIndex bool) error {
+	if limits.MaxBytes < 0 || limits.MaxFiles < 0 {
+		return fmt.Errorf("publish limits must be non-negative")
 	}
-	if len(files) > MaxArchiveEntries {
-		return fmt.Errorf("%w (%d entries)", ErrTooManyEntries, MaxArchiveEntries)
+	if err := limits.checkCount(len(files)); err != nil {
+		return err
 	}
-	seen := make(map[string]bool, len(files))
-	var total int64
+	v := manifestValidator{limits: limits, seen: make(map[string]bool, len(files))}
 	for _, file := range files {
-		if err := ValidatePath(file.Path); err != nil {
+		if err := v.add(file); err != nil {
 			return err
 		}
-		if seen[file.Path] {
-			return fmt.Errorf("duplicate manifest path: %s", file.Path)
-		}
-		seen[file.Path] = true
-		checksum, err := hex.DecodeString(file.Checksum)
-		if err != nil || len(checksum) != sha256.Size || file.Checksum != strings.ToLower(file.Checksum) {
-			return fmt.Errorf("invalid SHA-256 checksum: %s", file.Path)
-		}
-		if file.Size < 0 {
-			return fmt.Errorf("invalid file size: %s", file.Path)
-		}
-		if file.Size > maxBytes-total {
-			return fmt.Errorf("%w (%d bytes)", ErrSiteTooLarge, maxBytes)
-		}
-		total += file.Size
 	}
+	return v.finish(requireIndex)
+}
+
+type manifestValidator struct {
+	limits Limits
+	seen   map[string]bool
+	total  int64
+}
+
+func (v *manifestValidator) add(file domain.PublishedFile) error {
+	if err := v.limits.checkSize(v.total, file.Size); err != nil {
+		return err
+	}
+	if err := ValidatePath(file.Path); err != nil {
+		return err
+	}
+	if v.seen[file.Path] {
+		return fmt.Errorf("duplicate manifest path: %s", file.Path)
+	}
+	if len(file.Checksum) != 2*sha256.Size || strings.Trim(file.Checksum, "0123456789abcdef") != "" {
+		return fmt.Errorf("invalid SHA-256 checksum: %s", file.Path)
+	}
+	v.seen[file.Path] = true
+	v.total += file.Size
+	return nil
+}
+
+func (v *manifestValidator) finish(requireIndex bool) error {
 	// A file cannot also be a parent directory of another file.
-	for name := range seen {
-		parts := strings.Split(name, "/")
-		for i := 1; i < len(parts); i++ {
-			if seen[strings.Join(parts[:i], "/")] {
+	for name := range v.seen {
+		for i := range name {
+			if name[i] == '/' && v.seen[name[:i]] {
 				return fmt.Errorf("conflicting manifest path: %s", name)
 			}
 		}
 	}
-	if requireIndex && !seen["index.html"] {
+	if requireIndex && !v.seen["index.html"] {
 		return fmt.Errorf("publish requires a root index.html")
 	}
 	return nil
 }
 
-// decodeManifest bounds file count while decoding, rather than after allocating
-// the entire array. The caller must bound src to MaxManifestBytes.
-func decodeManifest(src io.Reader) ([]domain.PublishedFile, error) {
-	decoder := json.NewDecoder(src)
+// ReadFileListing decodes a remote listing, which can be empty for a new site.
+func ReadFileListing(src io.Reader) ([]domain.PublishedFile, error) {
+	return decodeManifest(src, Limits{}, false)
+}
+
+func decodeManifest(src io.Reader, limits Limits, requireIndex bool) ([]domain.PublishedFile, error) {
+	// json.Decoder buffers a whole value, including whitespace. Fold padding
+	// before it reaches the decoder and allow one file record of lookahead:
+	// a fully \u-escaped path, checksum, size and JSON syntax. Replenish only
+	// bytes actually consumed, since the decoder may read into the next file.
+	input := &io.LimitedReader{R: &manifestReader{src: src}, N: int64(6*maxPathBytes() + 1024)}
+	decoder := json.NewDecoder(input)
 	token, err := decoder.Token()
 	if err != nil {
 		return nil, err
@@ -162,13 +180,23 @@ func decodeManifest(src io.Reader) ([]domain.PublishedFile, error) {
 	if token != json.Delim('[') {
 		return nil, fmt.Errorf("manifest must be a file array")
 	}
+	v := manifestValidator{limits: limits, seen: make(map[string]bool)}
 	var files []domain.PublishedFile
+	start := decoder.InputOffset()
 	for decoder.More() {
-		if len(files) >= MaxArchiveEntries {
-			return nil, fmt.Errorf("%w (%d entries)", ErrTooManyEntries, MaxArchiveEntries)
+		if err := limits.checkCount(len(files) + 1); err != nil {
+			return nil, err
 		}
 		var file domain.PublishedFile
 		if err := decoder.Decode(&file); err != nil {
+			if input.N == 0 {
+				return nil, fmt.Errorf("invalid or overlong manifest file record")
+			}
+			return nil, err
+		}
+		input.N += decoder.InputOffset() - start
+		start = decoder.InputOffset()
+		if err := v.add(file); err != nil {
 			return nil, err
 		}
 		files = append(files, file)
@@ -176,15 +204,55 @@ func decodeManifest(src io.Reader) ([]domain.PublishedFile, error) {
 	if _, err := decoder.Token(); err != nil {
 		return nil, err
 	}
-	// Preserve json.Unmarshal's rejection of a second value or trailing junk.
-	var extra json.RawMessage
-	if err := decoder.Decode(&extra); err != io.EOF {
-		if err != nil {
+	// Reject trailing junk without decoding a second, potentially huge value.
+	if _, err := decoder.Token(); err != io.EOF || input.N == 0 {
+		if err != nil && err != io.EOF {
 			return nil, err
 		}
 		return nil, fmt.Errorf("unexpected data after manifest")
 	}
+	if err := v.finish(requireIndex); err != nil {
+		return nil, err
+	}
 	return files, nil
+}
+
+// manifestReader collapses runs of JSON whitespace outside strings to one
+// byte. Keeping the separator avoids turning malformed "1 2" into "12".
+type manifestReader struct {
+	src                    io.Reader
+	quoted, escaped, space bool
+}
+
+func (r *manifestReader) Read(p []byte) (int, error) {
+	for {
+		n, err := r.src.Read(p)
+		used := 0
+		for _, b := range p[:n] {
+			if r.quoted {
+				if r.escaped {
+					r.escaped = false
+				} else if b == '\\' {
+					r.escaped = true
+				} else if b == '"' {
+					r.quoted = false
+				}
+			} else if b == ' ' || b == '\n' || b == '\r' || b == '\t' {
+				if r.space {
+					continue
+				}
+				r.space = true
+			} else {
+				r.quoted = b == '"'
+				r.space = false
+			}
+			p[used] = b
+			used++
+		}
+		if used > 0 || err != nil || n == 0 {
+			return used, err
+		}
+	}
 }
 
 type FileDiff struct {
@@ -196,10 +264,10 @@ type FileDiff struct {
 // DiffFiles compares content, not timestamps. Missing local paths are deletions.
 func DiffFiles(local, remote []domain.PublishedFile) (FileDiff, error) {
 	var diff FileDiff
-	if err := validateManifest(local, math.MaxInt64, true); err != nil {
+	if err := validateManifest(local, Limits{}, true); err != nil {
 		return diff, err
 	}
-	if err := validateManifest(remote, math.MaxInt64, false); err != nil {
+	if err := validateManifest(remote, Limits{}, false); err != nil {
 		return diff, err
 	}
 	previous := make(map[string]domain.PublishedFile, len(remote))

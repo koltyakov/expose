@@ -15,6 +15,7 @@ import (
 	"github.com/quic-go/quic-go/http3"
 
 	"github.com/koltyakov/expose/internal/domain"
+	"github.com/koltyakov/expose/internal/streamflow"
 	"github.com/koltyakov/expose/internal/timerpool"
 	"github.com/koltyakov/expose/internal/traffic"
 	"github.com/koltyakov/expose/internal/tunnelproto"
@@ -480,12 +481,19 @@ func (rt *clientH3MultiStreamRuntime) handleWorkerHTTPRequest(stream *http3.Requ
 	stopCancel := context.AfterFunc(stream.Context(), cancel)
 	defer stopCancel()
 
-	var bodyCh <-chan []byte
+	reply := &workerReply{stream: stream, useV2: rt.useStreamV2}
+	defer reply.end()
+
+	var body *requestBody
 	var bodyDone chan struct{}
 	var bodyClean bool
 	if reqCopy.Streamed {
 		ch := make(chan []byte, streamingReqBodyBufSize)
-		bodyCh = ch
+		body = &requestBody{chunks: ch}
+		if reqCopy.FlowControl {
+			// QUIC paces this stream, but only sees what the queue took.
+			body.report = newUploadReporter(false, func(chunks int) { reply.acknowledge(reqCopy.ID, chunks) })
+		}
 		bodyDone = make(chan struct{})
 		go func() {
 			defer close(bodyDone)
@@ -495,11 +503,9 @@ func (rt *clientH3MultiStreamRuntime) handleWorkerHTTPRequest(stream *http3.Requ
 		}()
 	}
 
-	rt.client.forwardAndSend(reqCtx, rt.localBase, &reqCopy, bodyCh, func(msg tunnelproto.Message) error {
-		return writeH3RequestStreamJSON(stream, msg, rt.useStreamV2)
-	}, func(id string, payload []byte) error {
-		return writeH3RequestStreamBinary(stream, tunnelproto.BinaryFrameRespBody, id, 0, payload, rt.useStreamV2)
-	})
+	// These writes wait for the visitor without a deadline. The server bounds
+	// how long it may stall and then resets the worker, which ends them.
+	rt.client.forwardAndSend(reqCtx, rt.localBase, &reqCopy, body, reply.write, reply.writeBody)
 	forwardErr := reqCtx.Err()
 	if bodyDone == nil {
 		return forwardErr
@@ -527,6 +533,52 @@ func (rt *clientH3MultiStreamRuntime) handleWorkerHTTPRequest(stream *http3.Requ
 		return errH3RequestBodyStillActive
 	}
 	return nil
+}
+
+// workerReply writes the response of one request to its worker stream, and the
+// acknowledgements of the upload in between. The server may give the worker to
+// another request after the last response frame, so nothing follows that.
+type workerReply struct {
+	stream io.Writer
+	useV2  bool
+	acks   streamflow.Acks
+
+	mu    sync.Mutex // held during writes, which must not mix
+	ended bool
+}
+
+var errWorkerReplyEnded = errors.New("response already sent")
+
+func (w *workerReply) write(msg tunnelproto.Message) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.ended {
+		return errWorkerReplyEnded
+	}
+	w.ended = msg.Kind == tunnelproto.KindRespBodyEnd || msg.Kind == tunnelproto.KindResponse && !msg.Response.Streamed
+	return writeStreamMessage(w.stream, msg, w.useV2)
+}
+
+func (w *workerReply) writeBody(id string, payload []byte) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return writeStreamBinary(w.stream, tunnelproto.BinaryFrameRespBody, id, 0, payload, w.useV2)
+}
+
+// acknowledge never blocks: a visitor who does not read its response holds up
+// the stream, but must not hold up the upload.
+func (w *workerReply) acknowledge(id string, chunks int) {
+	w.acks.Add(id, chunks, 0, func(id string, chunks int, _ int64) error {
+		return w.write(tunnelproto.Message{Kind: tunnelproto.KindReqAck, ReqAck: &tunnelproto.RequestAck{ID: id, Chunks: chunks}})
+	})
+}
+
+// end waits for an acknowledgement still being written and prevents more, so
+// that the caller may use or close the stream.
+func (w *workerReply) end() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.ended = true
 }
 
 // pumpStreamedRequestBodyMessages delivers request body frames to out until
@@ -658,15 +710,9 @@ func (rt *clientH3MultiStreamRuntime) handleWorkerWS(stream *http3.RequestStream
 		for {
 			msgType, payload, err := upstreamConn.ReadMessage()
 			if err != nil {
-				code := websocket.CloseNormalClosure
-				text := ""
-				if ce, ok := errors.AsType[*websocket.CloseError](err); ok {
-					code = ce.Code
-					text = ce.Text
-				}
 				_ = writeStreamJSON(tunnelproto.Message{
 					Kind:    tunnelproto.KindWSClose,
-					WSClose: &tunnelproto.WSClose{ID: streamID, Code: code, Text: text},
+					WSClose: tunneltransport.WSReadClose(streamID, err),
 				})
 				return
 			}
@@ -748,10 +794,14 @@ func writeH3RequestStreamJSON(stream *http3.RequestStream, msg tunnelproto.Messa
 	}
 	_ = stream.SetWriteDeadline(time.Now().Add(clientWSWriteTimeout))
 	defer func() { _ = stream.SetWriteDeadline(time.Time{}) }()
+	return writeStreamMessage(stream, msg, useV2)
+}
+
+func writeStreamMessage(w io.Writer, msg tunnelproto.Message, useV2 bool) error {
 	if useV2 {
-		return tunnelproto.WriteStreamJSONV2(stream, msg)
+		return tunnelproto.WriteStreamJSONV2(w, msg)
 	}
-	return tunnelproto.WriteStreamJSON(stream, msg)
+	return tunnelproto.WriteStreamJSON(w, msg)
 }
 
 func writeH3RequestStreamBinary(stream *http3.RequestStream, frameKind byte, id string, wsMessageType int, payload []byte, useV2 bool) error {
@@ -760,10 +810,14 @@ func writeH3RequestStreamBinary(stream *http3.RequestStream, frameKind byte, id 
 	}
 	_ = stream.SetWriteDeadline(time.Now().Add(clientWSWriteTimeout))
 	defer func() { _ = stream.SetWriteDeadline(time.Time{}) }()
+	return writeStreamBinary(stream, frameKind, id, wsMessageType, payload, useV2)
+}
+
+func writeStreamBinary(w io.Writer, frameKind byte, id string, wsMessageType int, payload []byte, useV2 bool) error {
 	if useV2 {
-		return tunnelproto.WriteStreamBinaryFrameV2(stream, frameKind, id, wsMessageType, payload)
+		return tunnelproto.WriteStreamBinaryFrameV2(w, frameKind, id, wsMessageType, payload)
 	}
-	return tunnelproto.WriteStreamBinaryFrame(stream, frameKind, id, wsMessageType, payload)
+	return tunnelproto.WriteStreamBinaryFrame(w, frameKind, id, wsMessageType, payload)
 }
 
 func closeH3RequestStream(stream *http3.RequestStream) {

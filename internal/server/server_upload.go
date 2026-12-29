@@ -49,6 +49,28 @@ func isUploadTunnelError(err error) bool {
 	return errors.As(err, &tunnelErr)
 }
 
+// uploadProgress records when a streamed request body last moved: a chunk went
+// into the tunnel, or the client reported that the application took some. What
+// the client still queues can keep a slow application busy long after the last
+// chunk was sent, so timeouts count from here. The zero value has no progress.
+type uploadProgress struct {
+	at atomic.Int64 // since uploadProgressEpoch
+}
+
+// uploadProgressEpoch makes the stored times monotonic.
+var uploadProgressEpoch = time.Now()
+
+func (p *uploadProgress) touch() { p.at.Store(int64(time.Since(uploadProgressEpoch))) }
+
+// left returns what remains of timeout, which started at since and starts over
+// with every progress.
+func (p *uploadProgress) left(since time.Time, timeout time.Duration) time.Duration {
+	if last := uploadProgressEpoch.Add(time.Duration(p.at.Load())); last.After(since) {
+		since = last
+	}
+	return timeout - time.Since(since)
+}
+
 type requestUpload struct {
 	r       *http.Request
 	rc      *http.ResponseController
@@ -59,6 +81,11 @@ type requestUpload struct {
 	// interruptTunnel, when set, unblocks a pending tunnel write. It must be
 	// safe to call concurrently with that write.
 	interruptTunnel func()
+
+	// onStop, when set, ends a wait for the client's permission to send more.
+	// Unlike interruptTunnel it leaves the tunnel usable, so finish calls it
+	// before letting the visitor drain. Only the handler uses it.
+	onStop func()
 
 	mu  sync.Mutex
 	err error
@@ -190,6 +217,9 @@ func (u *requestUpload) finish(drain bool) {
 	default:
 	}
 	u.stopped.Store(true)
+	if u.onStop != nil {
+		u.onStop()
+	}
 	if drain {
 		timer := time.NewTimer(uploadDrainTimeout)
 		select {
@@ -243,9 +273,11 @@ func drainUploadOnFinish(w http.ResponseWriter, r *http.Request, status int) boo
 // writeUploadFailure answers a request whose upload failed before any
 // response header was written.
 func (s *Server) writeUploadFailure(w http.ResponseWriter, r *http.Request, err error) {
+	if limit := limitHit(r, err); limit != nil {
+		s.rejectByLimit(w, r, limit)
+		return
+	}
 	switch {
-	case isBodyTooLargeError(err):
-		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 	case errors.Is(err, tunneltransport.ErrWritePumpBackpressure):
 		s.writePublicRejection(w, r, http.StatusServiceUnavailable, "tunnel overloaded", rejectionBackpressure)
 	default:

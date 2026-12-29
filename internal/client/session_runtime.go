@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/koltyakov/expose/internal/bytebudget"
+	"github.com/koltyakov/expose/internal/streamflow"
 	"github.com/koltyakov/expose/internal/timerpool"
 	"github.com/koltyakov/expose/internal/tunnelproto"
 	"github.com/koltyakov/expose/internal/tunneltransport"
@@ -119,7 +120,8 @@ type clientSessionRuntime struct {
 	streamedMu       sync.Mutex
 	streamedReqState map[string]*streamedRequestState
 
-	responses responseFlows
+	responses   streamflow.Sender // paces what this client sends
+	requestAcks streamflow.Acks   // lets the server pace uploads
 }
 
 func newClientSessionRuntimeFromConn(c *Client, parentCtx context.Context, localBase *url.URL, conn sessionTransportConn) (*clientSessionRuntime, error) {
@@ -243,8 +245,8 @@ func (rt *clientSessionRuntime) handleMessage(msg tunnelproto.Message) error {
 		rt.handleRequestCancel(msg.ReqCancel)
 	case tunnelproto.KindRespAck:
 		if msg.RespAck != nil {
-			rt.responses.resize(msg.RespAck.Window)
-			rt.responses.acknowledge(msg.RespAck.ID, msg.RespAck.Chunks)
+			rt.responses.Resize(msg.RespAck.Window)
+			rt.responses.Acknowledge(msg.RespAck.ID, msg.RespAck.Chunks)
 		}
 	case tunnelproto.KindWSOpen:
 		open := msg.WSOpen
@@ -354,13 +356,13 @@ func (rt *clientSessionRuntime) handleRequest(req *tunnelproto.HTTPRequest) {
 	}
 
 	reqCopy := *req
-	var bodyCh <-chan []byte
+	var body *requestBody
 	if reqCopy.Streamed {
-		bodyCh = rt.openStreamedRequest(reqCopy.ID)
+		body = rt.openStreamedRequest(reqCopy.ID, reqCopy.FlowControl)
 	}
 	reqCtx, cancel := requestContext(rt.ctx, &reqCopy)
 	rt.storeRequestCancel(reqCopy.ID, cancel)
-	flow := rt.responses.open(reqCopy.ID, reqCopy.ResponseWindow)
+	flow := rt.responses.Open(reqCopy.ID, reqCopy.ResponseWindow)
 	admitted := false
 	select {
 	case rt.requestSem <- struct{}{}:
@@ -369,12 +371,12 @@ func (rt *clientSessionRuntime) handleRequest(req *tunnelproto.HTTPRequest) {
 	}
 	rt.requestWG.Add(1)
 
-	go func(forwardReq tunnelproto.HTTPRequest, streamedBody <-chan []byte, hasSlot bool) {
+	go func(forwardReq tunnelproto.HTTPRequest, streamedBody *requestBody, hasSlot bool) {
 		defer rt.requestWG.Done()
 		defer rt.deleteRequestCancel(forwardReq.ID)
 		defer rt.reportAbandoned(forwardReq.ID)
 		defer rt.closeAndRemoveStreamedRequest(forwardReq.ID)
-		defer flow.finish()
+		defer flow.Finish()
 		defer cancel()
 
 		if !hasSlot {
@@ -390,12 +392,12 @@ func (rt *clientSessionRuntime) handleRequest(req *tunnelproto.HTTPRequest) {
 		defer func() { <-rt.requestSem }()
 
 		rt.client.forwardAndSend(reqCtx, rt.localBase, &forwardReq, streamedBody, rt.writeJSON, func(id string, payload []byte) error {
-			if err := flow.reserve(reqCtx, len(payload)); err != nil {
+			if err := flow.Reserve(reqCtx, tunnelproto.BodyChunkCapacity(len(payload))); err != nil {
 				return err
 			}
 			return rt.writeBinary(tunnelproto.BinaryFrameRespBody, id, 0, payload)
 		})
-	}(reqCopy, bodyCh, admitted)
+	}(reqCopy, body, admitted)
 }
 
 func (rt *clientSessionRuntime) handleReqBody(chunk *tunnelproto.BodyChunk) error {
@@ -439,12 +441,20 @@ func (rt *clientSessionRuntime) handleReqBodyEnd(chunk *tunnelproto.BodyChunk) {
 	rt.closeAndRemoveStreamedRequest(chunk.ID)
 }
 
-func (rt *clientSessionRuntime) openStreamedRequest(id string) <-chan []byte {
+// openStreamedRequest queues the body chunks of a request until the local
+// application takes them. A paced body never overfills its queue. The body of
+// an older server may, which then costs the request, see handleReqBody.
+func (rt *clientSessionRuntime) openStreamedRequest(id string, paced bool) *requestBody {
 	if strings.TrimSpace(id) == "" {
 		return nil
 	}
 
-	state := newStreamedRequestState(streamingReqBodyBufSize)
+	size, body := streamingReqBodyBufSize, &requestBody{}
+	if paced {
+		size, body.report = pacedReqBodyBufSize, rt.requestAcker(id)
+	}
+	state := newStreamedRequestState(size)
+	body.chunks = state.ch
 
 	rt.streamedMu.Lock()
 	if prev, exists := rt.streamedReqState[id]; exists {
@@ -453,7 +463,21 @@ func (rt *clientSessionRuntime) openStreamedRequest(id string) <-chan []byte {
 	}
 	rt.streamedReqState[id] = state
 	rt.streamedMu.Unlock()
-	return state.ch
+	return body
+}
+
+// requestAcker acknowledges the chunks of one paced request body.
+func (rt *clientSessionRuntime) requestAcker(id string) *uploadReporter {
+	return newUploadReporter(true, func(chunks int) {
+		rt.requestAcks.Add(id, chunks, 0, rt.sendRequestAck)
+	})
+}
+
+func (rt *clientSessionRuntime) sendRequestAck(id string, chunks int, _ int64) error {
+	if rt.writer == nil {
+		return tunneltransport.ErrWritePumpClosed
+	}
+	return rt.writer.WriteJSONWait(tunnelproto.Message{Kind: tunnelproto.KindReqAck, ReqAck: &tunnelproto.RequestAck{ID: id, Chunks: chunks}})
 }
 
 func (rt *clientSessionRuntime) getStreamedRequestState(id string) (*streamedRequestState, bool) {
@@ -483,7 +507,7 @@ func (rt *clientSessionRuntime) handleRequestCancel(cancelMsg *tunnelproto.Reque
 		return
 	}
 	rt.cancelRequest(cancelMsg.ID)
-	rt.responses.cancel(cancelMsg.ID)
+	rt.responses.Cancel(cancelMsg.ID)
 }
 
 func (rt *clientSessionRuntime) storeRequestCancel(id string, cancel context.CancelFunc) {
@@ -562,8 +586,9 @@ func (rt *clientSessionRuntime) cancelRequest(id string) {
 	}
 }
 
-// Request lifetime follows cancellation. TimeoutMs bounds queue waits and
-// upstream inactivity, not the total duration of an active response stream.
+// Request lifetime follows cancellation. TimeoutMs bounds queue waits and the
+// wait for response headers. How long a response may stay quiet or last is up
+// to the server, which cancels the request.
 func requestContext(parent context.Context, _ *tunnelproto.HTTPRequest) (context.Context, context.CancelFunc) {
 	return context.WithCancel(parent)
 }

@@ -27,7 +27,7 @@ func TestUpRouterCompressionNegotiationTransport(t *testing.T) {
 		}
 		maxPerHost := max(16, count*8)
 		if tr.MaxIdleConns != maxPerHost || tr.MaxIdleConnsPerHost != maxPerHost || tr.MaxConnsPerHost != maxPerHost ||
-			tr.IdleConnTimeout != upRouterProxyIdleConnTimeout || tr.ResponseHeaderTimeout != upRouterProxyResponseHeaderTTL {
+			tr.IdleConnTimeout != upRouterProxyIdleConnTimeout || tr.ResponseHeaderTimeout != 0 {
 			t.Fatal("router connection reuse, concurrency or timeout settings changed")
 		}
 	}

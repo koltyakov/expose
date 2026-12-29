@@ -2243,8 +2243,8 @@ func TestWriteStreamedResponseBody(t *testing.T) {
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 
-	if ok := s.writeStreamedResponseBody(w, req, pending, 5*time.Second); !ok {
-		t.Fatal("expected streamed response to complete")
+	if err := s.writeStreamedResponseBody(w, req, pending, 5*time.Second); err != nil {
+		t.Fatalf("expected streamed response to complete, got %v", err)
 	}
 
 	if got := w.Body.String(); got != "hello world" {
@@ -2265,7 +2265,7 @@ func TestWriteStreamedResponseBodyAborted(t *testing.T) {
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 
-	if ok := s.writeStreamedResponseBody(w, req, pending, 5*time.Second); ok {
+	if err := s.writeStreamedResponseBody(w, req, pending, 5*time.Second); err == nil {
 		t.Fatal("expected aborted stream to be reported as incomplete")
 	}
 	if got := w.Body.String(); got != "partial" {
@@ -2286,8 +2286,8 @@ func TestWriteStreamedResponseBodyTimeout(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 
 	start := time.Now()
-	if ok := s.writeStreamedResponseBody(w, req, pending, 100*time.Millisecond); ok {
-		t.Fatal("expected streamed response to time out")
+	if limit := limitHit(req, s.writeStreamedResponseBody(w, req, pending, 100*time.Millisecond)); limit == nil || limit.reason != rejectionStreamIdle {
+		t.Fatalf("expected the idle limit to end the response, got %v", limit)
 	}
 	elapsed := time.Since(start)
 

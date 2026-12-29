@@ -68,6 +68,9 @@ func (s *Server) MetricsHandler() http.HandlerFunc {
 		metric("expose_response_queue_bytes", s.queuedResponses.used.Load())
 		metric("expose_response_queue_limit_bytes", s.queuedResponses.limit)
 		metric("expose_response_queue_rejects_total", s.responseQueueRejects.Load())
+		for _, reason := range limitReasons {
+			_, _ = fmt.Fprintf(w, "expose_limit_hits_total{reason=%q} %d\n", reason, s.limitHits.forReason(reason).Load())
+		}
 		for _, limiter := range []struct {
 			name string
 			rl   *rateLimiter

@@ -39,8 +39,8 @@ func TestStartUpLocalRouterConfiguresDedicatedProxyResources(t *testing.T) {
 	if router.routes[0].proxy.BufferPool == nil {
 		t.Fatal("expected proxy buffer pool to be configured")
 	}
-	if router.tr.ResponseHeaderTimeout != upRouterProxyResponseHeaderTTL {
-		t.Fatalf("expected response header timeout %s, got %s", upRouterProxyResponseHeaderTTL, router.tr.ResponseHeaderTimeout)
+	if router.tr.ResponseHeaderTimeout != 0 {
+		t.Fatalf("the router caps header waits at %s, below what a server may allow", router.tr.ResponseHeaderTimeout)
 	}
 }
 

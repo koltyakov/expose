@@ -151,6 +151,13 @@ func (s *Server) handleSites(w http.ResponseWriter, r *http.Request) {
 	}
 	var release func()
 	if r.Method == http.MethodGet {
+		// Cold listings hash the entire revision; totals may walk every file.
+		// Apply the write timeout per network write, including the final flush.
+		controller := http.NewResponseController(w)
+		_ = controller.SetWriteDeadline(time.Time{})
+		timeout := durationOr(s.cfg.HTTPSWriteTimeout, httpsWriteTimeout)
+		defer func() { _ = controller.SetWriteDeadline(time.Now().Add(timeout)) }()
+		w = &publicDeadlineWriter{ResponseWriter: w, controller: controller, timeout: timeout, multiplexed: r.ProtoMajor >= 2}
 		s.sitesMu.RLock()
 		release = sync.OnceFunc(s.sitesMu.RUnlock)
 	} else {
@@ -263,6 +270,10 @@ func (s *Server) uploadSite(w http.ResponseWriter, r *http.Request, st siteStore
 		http.Error(w, s.hostnameConflict(r.Context(), key, host).Error(), http.StatusConflict)
 		return
 	}
+	owner := []any{"key_id", key} // for the log
+	if r.URL.Query().Get("domain") != "" {
+		owner = append(owner, "host", host) // otherwise a random one so far
+	}
 	if !s.authorizeSiteUpload(w, r, key, host, noExpiry) {
 		return
 	}
@@ -278,62 +289,65 @@ func (s *Server) uploadSite(w http.ResponseWriter, r *http.Request, st siteStore
 		return
 	}
 	defer releaseUpload()
+	// Active uploads may outlive ordinary absolute deadlines. Arm a deadline
+	// for net/http's final buffered response flush only after staging cleanup.
+	controller := http.NewResponseController(w)
+	_ = controller.SetWriteDeadline(time.Time{})
+	writeTimeout := durationOr(s.cfg.HTTPSWriteTimeout, httpsWriteTimeout)
+	defer func() { _ = controller.SetWriteDeadline(time.Now().Add(writeTimeout)) }()
 	if err := os.MkdirAll(s.publishDir(), 0700); err != nil {
-		s.siteError(w, err)
+		if r.ProtoMajor == 1 {
+			w.Header().Set("Connection", "close")
+		}
+		s.siteError(w, err, owner...)
 		return
 	}
+	// An active upload can outlive the orphan cleanup grace period without
+	// changing the staging directory's own modification time.
+	s.sitesMu.RLock()
 	dir, err := os.MkdirTemp(s.publishDir(), ".upload-")
+	if err == nil {
+		defer s.pinSiteDir(dir)()
+	}
+	s.sitesMu.RUnlock()
 	if err != nil {
-		s.siteError(w, err)
+		if r.ProtoMajor == 1 {
+			w.Header().Set("Connection", "close")
+		}
+		s.siteError(w, err, owner...)
 		return
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
-	// Active uploads may outlive ordinary absolute deadlines, but each body
-	// read must make progress within the idle interval.
-	controller := http.NewResponseController(w)
-	_ = controller.SetWriteDeadline(time.Time{})
 	idleTimeout := durationOr(s.cfg.PublishUploadIdleTimeout, config.DefaultPublishUploadIdleTimeout)
-	r.Body = &publicDeadlineBody{ReadCloser: r.Body, controller: controller, timeout: idleTimeout}
-	writeTimeout := durationOr(s.cfg.HTTPSWriteTimeout, httpsWriteTimeout)
-	defer func() {
-		// Close can drain unread HTTP/1 bytes without going through Read.
-		// Bound that work before returning the slot, and leave a deadline for
-		// net/http's final buffered response flush.
-		_ = r.Body.Close()
-		_ = controller.SetWriteDeadline(time.Now().Add(writeTimeout))
-	}()
+	body := &publicDeadlineBody{ReadCloser: r.Body, controller: controller, timeout: idleTimeout}
+	r.Body = body
+	defer func() { _ = body.Close() }()
 	writer := &publicDeadlineWriter{ResponseWriter: w, controller: controller, timeout: writeTimeout, multiplexed: r.ProtoMajor >= 2}
 	if r.ProtoMajor == 1 {
 		writer.drainTimeout = idleTimeout
 	}
 	w = writer
-	maxBytes := s.cfg.PublishMaxBytes
-	if maxBytes <= 0 {
-		maxBytes = config.DefaultPublishMaxBytes
-	}
-	var manifest []domain.PublishedFile
-	if incremental {
-		manifest, err = publish.ExtractDeltaWithLimit(r.Body, dir, maxBytes)
-	} else {
-		manifest, err = publish.ExtractWithManifest(r.Body, dir, maxBytes)
-	}
+	// Content-Length describes gzip bytes, not the final site's contents.
+	limits := publish.Limits{MaxBytes: s.cfg.PublishMaxBytes, MaxFiles: s.cfg.PublishMaxFiles}
+	manifest, err := limits.ExtractArchive(r.Body, dir, incremental)
 	if err != nil {
+		if r.ProtoMajor == 1 {
+			// An early rejection must not wait for a sender to finish the body
+			// in net/http's implicit drain or the deferred Close.
+			w.Header().Set("Connection", "close")
+			body.timeout = 0
+		}
+		if s.siteResourceError(w, err, owner...) {
+			return
+		}
 		var timeout net.Error
 		if errors.As(err, &timeout) && timeout.Timeout() {
 			http.Error(w, "site upload timed out; retry publishing", http.StatusRequestTimeout)
 			return
 		}
-		status := http.StatusBadRequest
-		if errors.Is(err, publish.ErrSiteTooLarge) ||
-			errors.Is(err, publish.ErrManifestTooLarge) ||
-			errors.Is(err, publish.ErrTooManyEntries) {
-			status = http.StatusRequestEntityTooLarge
-		}
-		http.Error(w, "invalid site archive: "+err.Error(), status)
+		http.Error(w, "invalid site archive: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	publishedAt := time.Now().UTC()
-	site := domain.PublishedSite{ID: id, ContentID: id, APIKeyID: key, SourceID: sourceID, Hostname: host, WS: ws, CreatedAt: publishedAt}
 	selectorHost := host
 	if r.URL.Query().Get("domain") == "" {
 		selectorHost = ""
@@ -343,7 +357,7 @@ func (s *Server) uploadSite(w http.ResponseWriter, r *http.Request, st siteStore
 	lookup := func(w http.ResponseWriter) (*domain.PublishedSite, bool) {
 		matches, err := st.PublishedSiteMatches(r.Context(), key, selectorHost, sourceID)
 		if err != nil {
-			s.siteError(w, err)
+			s.siteError(w, err, owner...)
 			return nil, false
 		}
 		previous, err := matchingPublishedSite(matches, host, sourceID, selectorHost != "")
@@ -385,19 +399,22 @@ func (s *Server) uploadSite(w http.ResponseWriter, r *http.Request, st siteStore
 			if unpin != nil {
 				defer unpin()
 			}
-			if err := publish.CompleteDeltaWithBase(baseDir, dir, manifest, maxBytes, baseManifest); err != nil {
+			if err := limits.CompleteDeltaWithBase(baseDir, dir, manifest, baseManifest); err != nil {
 				return err
 			}
 			// Unchanged files reuse the pinned base's gzip variants.
-			s.precompressSite(dir, baseDir, maxBytes)
-			return nil
+			return s.precompressSite(dir, baseDir, limits.MaxBytes)
 		}()
 		if err != nil {
+			if s.siteResourceError(w, err, owner...) {
+				return
+			}
 			http.Error(w, "invalid incremental site: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-	} else {
-		s.precompressSite(dir, "", maxBytes)
+	} else if err := s.precompressSite(dir, "", limits.MaxBytes); err != nil {
+		s.siteError(w, err, owner...)
+		return
 	}
 	s.sitesMu.Lock()
 	release := sync.OnceFunc(s.sitesMu.Unlock)
@@ -407,6 +424,8 @@ func (s *Server) uploadSite(w http.ResponseWriter, r *http.Request, st siteStore
 	if !ok {
 		return
 	}
+	publishedAt := time.Now().UTC()
+	site := domain.PublishedSite{ID: id, ContentID: id, APIKeyID: key, SourceID: sourceID, Hostname: host, WS: ws, CreatedAt: publishedAt}
 	if previous != nil {
 		site.ID = previous.ID
 		site.Hostname = previous.Hostname
@@ -433,7 +452,7 @@ func (s *Server) uploadSite(w http.ResponseWriter, r *http.Request, st siteStore
 	}
 	final := filepath.Join(s.publishDir(), id)
 	if err := os.Rename(dir, final); err != nil {
-		s.siteError(w, err)
+		s.siteError(w, err, owner...)
 		return
 	}
 	if previous != nil {
@@ -447,7 +466,7 @@ func (s *Server) uploadSite(w http.ResponseWriter, r *http.Request, st siteStore
 			http.Error(w, s.hostnameConflict(r.Context(), key, site.Hostname).Error(), http.StatusConflict)
 			return
 		}
-		s.siteError(w, err)
+		s.siteError(w, err, owner...)
 		return
 	}
 	status := http.StatusCreated
@@ -580,7 +599,12 @@ func (s *Server) writeSiteFiles(w http.ResponseWriter, r *http.Request, st siteS
 	_, _ = w.Write(data)
 }
 
-func (s *Server) siteError(w http.ResponseWriter, err error) {
+// siteError answers a failed operation on a published site. attrs are added to
+// its log record.
+func (s *Server) siteError(w http.ResponseWriter, err error, attrs ...any) {
+	if s.siteResourceError(w, err, attrs...) {
+		return
+	}
 	if errors.Is(err, sqlite.ErrHostnameInUse) {
 		http.Error(w, "hostname already in use", http.StatusConflict)
 		return
@@ -590,7 +614,7 @@ func (s *Server) siteError(w http.ResponseWriter, err error) {
 		return
 	}
 	if s.log != nil {
-		s.log.Error("published site operation failed", "err", err)
+		s.log.Error("published site operation failed", append([]any{"err", err}, attrs...)...)
 	}
 	http.Error(w, "published site operation failed", http.StatusInternalServerError)
 }
@@ -670,9 +694,8 @@ func (s *Server) servePublishedSite(w http.ResponseWriter, r *http.Request, host
 }
 
 // siteTombstonePrefix names publication directories that were unpublished
-// and await removal. Renaming is one metadata operation; removing up to
-// maxSiteFiles files is not, so it runs after sitesMu is released. Tombstones
-// are named .trash-STORAGEID-SUFFIX, outside the site_ and .upload- names that
+// and await removal. Large directories are removed after releasing sitesMu.
+// Tombstones are named .trash-STORAGEID-SUFFIX, outside the site_ and .upload- names that
 // cleanup otherwise ages before removal.
 const siteTombstonePrefix = ".trash-"
 

@@ -26,6 +26,7 @@ const (
 	KindRespBody    = "resp_body"
 	KindRespBodyEnd = "resp_body_end"
 	KindRespAck     = "resp_ack"
+	KindReqAck      = "req_ack"
 	KindWSOpen      = "ws_open"
 	KindWSOpenAck   = "ws_open_ack"
 	KindWSData      = "ws_data"
@@ -70,6 +71,7 @@ const (
 	frameKindError
 	frameKindClose
 	frameKindRespAck
+	frameKindReqAck
 )
 
 // Message is the top-level envelope exchanged on the tunnel WebSocket.
@@ -80,6 +82,7 @@ type Message struct {
 	ReqCancel  *RequestCancel `json:"req_cancel,omitempty"`
 	BodyChunk  *BodyChunk     `json:"body_chunk,omitempty"`
 	RespAck    *ResponseAck   `json:"resp_ack,omitempty"`
+	ReqAck     *RequestAck    `json:"req_ack,omitempty"`
 	WSOpen     *WSOpen        `json:"ws_open,omitempty"`
 	WSOpenAck  *WSOpenAck     `json:"ws_open_ack,omitempty"`
 	WSData     *WSData        `json:"ws_data,omitempty"`
@@ -105,6 +108,13 @@ type HTTPRequest struct {
 	// retained chunk capacity all responses on this tunnel may have
 	// unacknowledged together. Zero means the server does not support it.
 	ResponseWindow int64 `json:"response_window,omitempty"`
+	// FlowControl asks the client to acknowledge a streamed request body with
+	// [KindReqAck]. On a shared tunnel the server paces the body by that, within
+	// the window the client offered when it connected. A dedicated stream is
+	// paced by QUIC, and acknowledgements only show that the application still
+	// takes the body. Older clients ignore the field. The client acknowledges
+	// only when asked, because older servers reject unknown frames.
+	FlowControl bool `json:"flow_control,omitempty"`
 }
 
 // HTTPResponse is the client's reply to a forwarded [HTTPRequest].
@@ -127,6 +137,14 @@ type ResponseAck struct {
 	ID     string `json:"id"`
 	Chunks int    `json:"chunks"`
 	Window int64  `json:"window,omitempty"`
+}
+
+// RequestAck tells the server that the local application has taken the oldest
+// unacknowledged chunks of a streamed request body. Without any chunks it has
+// taken a part of the next one.
+type RequestAck struct {
+	ID     string `json:"id"`
+	Chunks int    `json:"chunks"`
 }
 
 // RequestCancel instructs the client to cancel an in-flight forwarded HTTP
@@ -209,6 +227,7 @@ type requestMeta struct {
 	TimeoutMs int                 `json:"timeout_ms,omitempty"`
 
 	ResponseWindow int64 `json:"response_window,omitempty"`
+	FlowControl    bool  `json:"flow_control,omitempty"`
 }
 
 type responseMeta struct {
@@ -222,6 +241,10 @@ type responseMeta struct {
 type responseAckMeta struct {
 	Chunks int   `json:"chunks"`
 	Window int64 `json:"window,omitempty"`
+}
+
+type requestAckMeta struct {
+	Chunks int `json:"chunks"`
 }
 
 type wsOpenMeta struct {
@@ -439,6 +462,20 @@ func BodyChunkCapacity(n int) int64 {
 		}
 	}
 	return int64(n)
+}
+
+// MinRequestChunkCharge is the least a request body chunk takes up of the
+// window a client offers for uploads. It bounds how many chunks the client has
+// to queue, so it can size that queue up front.
+const MinRequestChunkCharge = 16 << 10
+
+// RequestChunkCharge is what a request body chunk of n bytes takes up of the
+// client's upload window.
+func RequestChunkCharge(n int) int64 {
+	if n <= 0 {
+		return 0
+	}
+	return max(BodyChunkCapacity(n), MinRequestChunkCharge)
 }
 
 func getBodyChunkBuf(n int) []byte {
@@ -676,6 +713,7 @@ func encodeMessageFrame(msg Message) (encodedFrame, error) {
 			TimeoutMs: msg.Request.TimeoutMs,
 
 			ResponseWindow: msg.Request.ResponseWindow,
+			FlowControl:    msg.Request.FlowControl,
 		})
 		if err != nil {
 			return encodedFrame{}, err
@@ -709,6 +747,15 @@ func encodeMessageFrame(msg Message) (encodedFrame, error) {
 			return encodedFrame{}, err
 		}
 		return newEncodedFrame(frameKindRespAck, msg.RespAck.ID, 0, meta, nil)
+	case KindReqAck:
+		if msg.ReqAck == nil {
+			return encodedFrame{}, errors.New("request ack payload is required")
+		}
+		meta, err := json.Marshal(requestAckMeta{Chunks: msg.ReqAck.Chunks})
+		if err != nil {
+			return encodedFrame{}, err
+		}
+		return newEncodedFrame(frameKindReqAck, msg.ReqAck.ID, 0, meta, nil)
 	case KindReqCancel:
 		if msg.ReqCancel == nil {
 			return encodedFrame{}, errors.New("request cancel payload is required")
@@ -912,6 +959,7 @@ func decodeFrameParts(frameKind byte, id string, wsMsgType int, meta, payload []
 				TimeoutMs: request.TimeoutMs,
 
 				ResponseWindow: request.ResponseWindow,
+				FlowControl:    request.FlowControl,
 			},
 		}, nil
 	case frameKindResponse:
@@ -937,6 +985,12 @@ func decodeFrameParts(frameKind byte, id string, wsMsgType int, meta, payload []
 			return Message{}, err
 		}
 		return Message{Kind: KindRespAck, RespAck: &ResponseAck{ID: id, Chunks: ack.Chunks, Window: ack.Window}}, nil
+	case frameKindReqAck:
+		var ack requestAckMeta
+		if err := decodeFrameMeta(meta, &ack); err != nil {
+			return Message{}, err
+		}
+		return Message{Kind: KindReqAck, ReqAck: &RequestAck{ID: id, Chunks: ack.Chunks}}, nil
 	case frameKindReqCancel:
 		return Message{Kind: KindReqCancel, ReqCancel: &RequestCancel{ID: id}}, nil
 	case frameKindReqBody:

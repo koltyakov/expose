@@ -117,6 +117,12 @@ Add `--insecure` when testing against local self-signed TLS, such as `127.0.0.1.
 - **Client silence timeout**: If nothing at all arrives from the server for three ping intervals (90 seconds by default), the client treats the tunnel as dead and reconnects, instead of waiting for TCP to give up on a path that dropped without closing.
 - **Server restart**: Clients reconnect automatically after a server restart.
 
+## Event streams or slow uploads stop after 30 seconds
+
+- **Update both sides**: up to v0.34.0, the client and the server each cut a response that sends nothing for `EXPOSE_REQUEST_TIMEOUT` (30 seconds by default), and fail large uploads that the application reads slowly. One old side is enough. See [Upgrading](upgrading.md#some-fixes-need-both-sides) for workarounds.
+- **Check the server's limits**: `EXPOSE_STREAM_IDLE_TIMEOUT` and `EXPOSE_MAX_STREAM_DURATION` also end streams. The server log then contains `stream-idle-limit` or `stream-duration-limit`.
+- **Check the application**: a request that gets no response at all still times out with `504`. Servers up to v0.34.0 usually answer `502` instead on QUIC tunnels.
+
 ## ACME rate limits
 
 If your ACME provider reports a rate limit while using `auto` or `dynamic` mode:

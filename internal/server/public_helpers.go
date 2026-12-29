@@ -11,6 +11,7 @@ import (
 
 	"github.com/koltyakov/expose/internal/domain"
 	"github.com/koltyakov/expose/internal/netutil"
+	"github.com/koltyakov/expose/internal/timerpool"
 	"github.com/koltyakov/expose/internal/tunnelproto"
 )
 
@@ -241,7 +242,7 @@ func (s *Server) proxyPublicHTTP(w http.ResponseWriter, r *http.Request, route d
 		pending.discardBody()
 	}()
 
-	streamed, err := s.sendRequestHead(reqID, r, requestHeaders, s.responseWindow(sess), sess.writeJSON)
+	streamed, err := s.sendRequestHead(reqID, r, requestHeaders, bodyFlow{responseWindow: s.responseWindow(sess), uploadAcks: sess.uploadWindow > 0}, sess.writeJSON)
 	if err != nil {
 		s.abortPendingRequest(sess, reqID)
 		s.writeUploadFailure(w, r, err)
@@ -252,8 +253,21 @@ func (s *Server) proxyPublicHTTP(w http.ResponseWriter, r *http.Request, route d
 	// sends before reading all of it reaches the visitor at once.
 	var upload *requestUpload
 	if streamed {
+		// The tunnel is shared, so the client cannot stop reading it for one
+		// slow application. It acknowledges what the application took instead.
+		flow := sess.uploads.Open(reqID, sess.uploadWindow)
+		defer sess.uploads.Cancel(reqID)
+		waitCtx, stopWaiting := context.WithCancelCause(r.Context())
+		defer stopWaiting(nil)
 		upload = s.startRequestUpload(w, r, reqID, sess.writeJSON, func(payload []byte) error {
-			return sess.writeBinaryFrame(tunnelproto.BinaryFrameReqBody, reqID, 0, payload)
+			if err := flow.Reserve(waitCtx, tunnelproto.RequestChunkCharge(len(payload))); err != nil {
+				return err
+			}
+			if err := sess.writeBinaryFrame(tunnelproto.BinaryFrameReqBody, reqID, 0, payload); err != nil {
+				return err
+			}
+			pending.upload.touch()
+			return nil
 		}, nil, func(err error) {
 			if err != nil && !errors.Is(err, errUploadStopped) {
 				// The origin cannot get the rest of the body. Cancel the
@@ -261,6 +275,7 @@ func (s *Server) proxyPublicHTTP(w http.ResponseWriter, r *http.Request, route d
 				s.abortPendingRequest(sess, reqID)
 			}
 		})
+		upload.onStop = func() { stopWaiting(errUploadStopped) }
 		// Runs before the pending cleanup above: the upload is joined
 		// before the handler returns.
 		defer upload.finish(false)
@@ -269,8 +284,14 @@ func (s *Server) proxyPublicHTTP(w http.ResponseWriter, r *http.Request, route d
 	resp, ok, timedOut := s.waitPendingHeader(r.Context(), pending, upload)
 	if !ok || resp == nil {
 		s.abortPendingRequest(sess, reqID)
-		if err := upload.failure(); err != nil {
-			s.writeUploadFailure(w, r, err)
+		uploadErr := upload.failure()
+		if limit := limitHit(r, uploadErr); limit != nil {
+			s.rejectByLimit(w, r, limit)
+			finishUploadAfterResponse(w, r, limit.status, upload)
+			return
+		}
+		if uploadErr != nil {
+			s.writeUploadFailure(w, r, uploadErr)
 			return
 		}
 		if timedOut {
@@ -296,6 +317,14 @@ func (s *Server) proxyPublicHTTP(w http.ResponseWriter, r *http.Request, route d
 		s.queueDomainTouch(route.Domain.ID)
 		return
 	}
+	if limit := s.responseOverLimit(r, resp); limit != nil {
+		if resp.Streamed {
+			s.abortPendingRequest(sess, reqID)
+		}
+		s.rejectByLimit(w, r, limit)
+		finishUploadAfterResponse(w, r, limit.status, upload)
+		return
+	}
 	respHeaders := resp.Headers
 	netutil.RemoveHopByHopHeadersPreserveUpgrade(respHeaders)
 	stripUpstreamAltSvc(respHeaders)
@@ -315,14 +344,9 @@ func (s *Server) proxyPublicHTTP(w http.ResponseWriter, r *http.Request, route d
 				sess.acknowledgeResponse(reqID, chunks, s.responseConsumed(sess, size, keptUp))
 			}
 		}
-		if !s.writeStreamedResponseBody(w, r, pending, s.cfg.RequestTimeout) {
+		if err := s.writeStreamedResponseBody(s.limitResponseBody(w), r, pending, s.cfg.StreamIdleTimeout); err != nil {
 			s.abortPendingRequest(sess, reqID)
-			if r.Context().Err() == nil {
-				// The body is truncated and the status line already went out.
-				// Abort the connection so the visitor sees a failed transfer
-				// instead of a silently incomplete response.
-				panic(http.ErrAbortHandler)
-			}
+			s.abortCutResponse(r, err, upload.failure())
 		}
 	} else {
 		b, err := resp.Payload()
@@ -350,8 +374,9 @@ func finishUploadAfterResponse(w http.ResponseWriter, r *http.Request, status in
 }
 
 // waitPendingHeader waits for the response header. While a streamed upload
-// runs, the wait is bounded only by the visitor; RequestTimeout starts when
-// the upload ends, as it did when uploads completed before the wait.
+// runs, the wait is bounded only by the visitor. RequestTimeout starts when the
+// upload ends, and starts over whenever the application takes more of what is
+// still on its way.
 func (s *Server) waitPendingHeader(ctx context.Context, pending *pendingRequest, upload *requestUpload) (resp *tunnelproto.HTTPResponse, ok, timedOut bool) {
 	if upload != nil {
 		select {
@@ -368,13 +393,26 @@ func (s *Server) waitPendingHeader(ctx context.Context, pending *pendingRequest,
 			}
 		}
 	}
-	waitCtx, cancel := context.WithTimeout(ctx, s.cfg.RequestTimeout)
-	defer cancel()
-	resp, ok = pending.waitHeader(waitCtx)
-	if !ok && errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
-		timedOut = true
+	since := time.Now()
+	timer := timerpool.Acquire(s.cfg.RequestTimeout)
+	defer timerpool.Release(timer)
+	for {
+		select {
+		case resp := <-pending.headerCh:
+			return resp, resp != nil, false
+		case <-pending.doneCh:
+			resp, ok := pending.waitHeader(ctx)
+			return resp, ok, false
+		case <-ctx.Done():
+			return nil, false, false
+		case <-timer.C:
+			left := pending.upload.left(since, s.cfg.RequestTimeout)
+			if left <= 0 {
+				return nil, false, true
+			}
+			timer.Reset(left)
+		}
 	}
-	return resp, ok, timedOut
 }
 
 func normalizeUpstreamStatus(status int) int {

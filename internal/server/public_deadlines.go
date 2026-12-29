@@ -2,9 +2,11 @@ package server
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -54,6 +56,8 @@ type publicDeadlineBody struct {
 	capBytes int64
 	capUntil time.Time
 
+	limit *durationLimit // of the request; once over, every read fails with it
+
 	// cleared records that the multiplexed path dropped the request-wide
 	// read deadline set by requestReadDeadlineMiddleware; the watchdog
 	// replaces it.
@@ -76,10 +80,20 @@ func (b *publicDeadlineBody) readDeadline(now time.Time) time.Time {
 	if b.capBytes > 0 && b.capUntil.Before(deadline) {
 		deadline = b.capUntil
 	}
+	return b.withinLimit(deadline)
+}
+
+func (b *publicDeadlineBody) withinLimit(deadline time.Time) time.Time {
+	if b.limit != nil && b.limit.until.Before(deadline) {
+		return b.limit.until
+	}
 	return deadline
 }
 
 func (b *publicDeadlineBody) Read(p []byte) (int, error) {
+	if b.limit.over() {
+		return 0, b.limit.reached
+	}
 	deadline := b.readDeadline(time.Now())
 	if b.multiplexed {
 		if !b.cleared {
@@ -95,6 +109,9 @@ func (b *publicDeadlineBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if b.capBytes > 0 {
 		b.capBytes -= int64(n)
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) && b.limit.over() {
+		err = b.limit.reached
 	}
 	return n, err
 }
@@ -144,7 +161,7 @@ func (b *publicDeadlineBody) Close() error {
 		return b.ReadCloser.Close()
 	}
 	// HTTP/1.1 may drain unread bytes in Close without calling our Read method.
-	_ = b.controller.SetReadDeadline(time.Now().Add(b.timeout))
+	_ = b.controller.SetReadDeadline(b.withinLimit(time.Now().Add(b.timeout)))
 	defer func() { _ = b.controller.SetReadDeadline(time.Time{}) }()
 	return b.ReadCloser.Close()
 }

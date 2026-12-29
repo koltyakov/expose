@@ -278,6 +278,10 @@ func (d *pubStatsDisplay) render(stats domain.PublishedSiteStats, roundTrip time
 		watchRows = 1
 	}
 	if watch := d.watch; watch != nil {
+		if d.interactive && watch.PublishError != "" {
+			field("Publish", watch.PublishError)
+			watchRows++
+		}
 		if watch.StatsError != "" {
 			field("Stats", watch.StatsError)
 			watchRows++

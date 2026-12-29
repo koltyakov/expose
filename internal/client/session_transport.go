@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -167,7 +168,7 @@ func (c *Client) connectWebSocketTransport(ctx context.Context, reg domain.Regis
 		return nc, nil
 	}
 	dialURL, token := splitConnectToken(reg.WSURL, reg)
-	conn, _, err := dialer.DialContext(ctx, dialURL, connectAuthHeader(token))
+	conn, _, err := dialer.DialContext(ctx, dialURL, sharedConnectHeader(token))
 	if !stopWatch() {
 		// ctx ended during the handshake and closed its connection.
 		<-watchDone
@@ -212,9 +213,7 @@ func (c *Client) connectHTTP3Transport(ctx context.Context, reg domain.RegisterR
 		_ = quicConn.CloseWithError(0, "")
 		return sessionTransportConn{}, err
 	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
+	req.Header = sharedConnectHeader(token)
 	_, rejected, err := h3ControlHandshake(ctx, quicConn, stream, req)
 	if err != nil {
 		_ = h3Transport.Close()
@@ -462,6 +461,17 @@ func connectAuthHeader(token string) http.Header {
 		return nil
 	}
 	return http.Header{"Authorization": []string{"Bearer " + token}}
+}
+
+// sharedConnectHeader builds the connect header for a tunnel that carries all
+// requests over one connection and therefore needs upload flow control.
+func sharedConnectHeader(token string) http.Header {
+	header := connectAuthHeader(token)
+	if header == nil {
+		header = make(http.Header)
+	}
+	header.Set(domain.UploadWindowHeader, strconv.Itoa(uploadWindow))
+	return header
 }
 
 // validateSecureTransportURL rejects plaintext tunnel transport URLs before

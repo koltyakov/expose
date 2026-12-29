@@ -93,6 +93,16 @@ func (s *Server) primeSiteManifest(id string, files []domain.PublishedFile) (int
 	if len(files) == 0 {
 		return 0, 0, false
 	}
+	// Avoid materializing a huge JSON listing under sitesMu when the paths
+	// and checksums alone already exceed the cache's entire capacity.
+	var minBytes, fileBytes int64
+	for _, file := range files {
+		minBytes += int64(len(file.Path) + len(file.Checksum))
+		fileBytes += file.Size
+	}
+	if minBytes > siteManifestCacheBytes {
+		return len(files), fileBytes, true
+	}
 	entry, err := encodeSiteManifest(files)
 	if err != nil {
 		return 0, 0, false
@@ -114,12 +124,16 @@ func (s *Server) cachedManifest(id string) []domain.PublishedFile {
 	return files
 }
 
-// precompressSite writes gzip variants into an unpublished directory. They
-// are optional: a failure is logged and the site is served uncompressed.
-func (s *Server) precompressSite(dir, baseDir string, maxBytes int64) {
-	if err := publish.Precompress(dir, baseDir, maxBytes); err != nil && s.log != nil {
+// Gzip variants are optional, but a full disk must abort the publication.
+func (s *Server) precompressSite(dir, baseDir string, maxBytes int64) error {
+	err := publish.Precompress(dir, baseDir, maxBytes)
+	if publish.IsStorageFull(err) {
+		return err
+	}
+	if err != nil && s.log != nil {
 		s.log.Warn("precompress published site", "err", err)
 	}
+	return nil
 }
 
 // siteManifestFiles hashes a revision; tests replace it to hold hashing open.

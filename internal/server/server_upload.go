@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"sync"
@@ -25,11 +26,15 @@ import (
 // the end marker does not cost a reusable tunnel.
 
 const (
-	// uploadDrainTimeout bounds how long an HTTP/1 visitor may keep sending
-	// after the response is complete. While draining, net/http discards up
-	// to its own post-handler limit so the connection can serve another
-	// request. HTTP/2 and HTTP/3 end the stream cleanly with no drain.
+	// uploadDrainTimeout is how long an HTTP/1 visitor may send nothing after
+	// the response is complete before the drain ends. What does arrive is
+	// discarded: closing a connection with unread input resets it, and the
+	// visitor then loses whatever part of the response it has not read yet.
+	// A drained connection can also serve another request. HTTP/2 and HTTP/3
+	// end the stream cleanly with no drain.
 	uploadDrainTimeout = 500 * time.Millisecond
+	// uploadDrainLimit bounds the whole drain for a visitor that keeps sending.
+	uploadDrainLimit = 5 * time.Second
 	// uploadInterruptRetry re-applies the read interrupt. Each body Read can
 	// install its own idle deadline and overwrite the previous one.
 	uploadInterruptRetry = 20 * time.Millisecond
@@ -76,7 +81,11 @@ type requestUpload struct {
 	rc      *http.ResponseController
 	stopped atomic.Bool
 	bodyEOF atomic.Bool
-	done    chan struct{}
+	// draining lets a stopped upload read on and discard; drained counts
+	// those reads.
+	draining atomic.Bool
+	drained  atomic.Int64
+	done     chan struct{}
 
 	// interruptTunnel, when set, unblocks a pending tunnel write. It must be
 	// safe to call concurrently with that write.
@@ -206,7 +215,7 @@ func (u *requestUpload) doneCh() <-chan struct{} {
 
 // finish stops forwarding and joins the upload goroutine. Call it only once
 // the final response is complete (or abandoned); a finished upload returns at
-// once. drain lets an HTTP/1 visitor finish sending within the bound.
+// once. drain lets an HTTP/1 visitor finish sending within the bounds.
 func (u *requestUpload) finish(drain bool) {
 	if u == nil {
 		return
@@ -216,19 +225,15 @@ func (u *requestUpload) finish(drain bool) {
 		return
 	default:
 	}
+	u.draining.Store(drain)
 	u.stopped.Store(true)
 	if u.onStop != nil {
 		u.onStop()
 	}
-	if drain {
-		timer := time.NewTimer(uploadDrainTimeout)
-		select {
-		case <-u.done:
-			timer.Stop()
-			return
-		case <-timer.C:
-		}
+	if drain && u.awaitDrain() {
+		return
 	}
+	u.draining.Store(false)
 	if u.interruptTunnel != nil {
 		u.interruptTunnel()
 	}
@@ -250,6 +255,48 @@ func (u *requestUpload) finish(drain bool) {
 		case <-u.done:
 			return
 		case <-ticker.C:
+		}
+	}
+}
+
+// awaitDrain waits for the visitor to finish sending and reports whether the
+// upload ended. It gives up on a visitor that went quiet or reached
+// uploadDrainLimit. A pending tunnel write would keep the visitor's body from
+// being read, so it is interrupted once it has had its time.
+func (u *requestUpload) awaitDrain() bool {
+	limit := time.NewTimer(uploadDrainLimit)
+	defer limit.Stop()
+	ticker := time.NewTicker(uploadDrainTimeout)
+	defer ticker.Stop()
+	interrupt := u.interruptTunnel
+	for seen := u.drained.Load(); ; {
+		select {
+		case <-u.done:
+			return true
+		case <-limit.C:
+			return false
+		case <-ticker.C:
+		}
+		drained := u.drained.Load()
+		if drained == seen {
+			if interrupt == nil {
+				return false
+			}
+			interrupt()
+			interrupt = nil
+		}
+		seen = drained
+	}
+}
+
+// discardRest reads the rest of a stopped upload for as long as finish lets it
+// drain. readErr is the result of the last read.
+func (u *requestUpload) discardRest(body io.Reader, buf []byte, readErr error) {
+	for readErr == nil && u.draining.Load() {
+		u.drained.Add(1)
+		_, readErr = body.Read(buf)
+		if errors.Is(readErr, io.EOF) {
+			u.bodyEOF.Store(true)
 		}
 	}
 }

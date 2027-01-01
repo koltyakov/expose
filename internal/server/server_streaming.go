@@ -152,8 +152,8 @@ func (s *Server) sendRequestHead(reqID string, r *http.Request, headers map[stri
 // streamRequestBody copies r.Body after a streamed envelope and ends it with
 // KindReqBodyEnd. Tunnel write failures are wrapped in uploadTunnelError.
 // Once the upload is stopped, read bytes are discarded and the copy ends with
-// errUploadStopped. An HTTP/1 body is then closed, which lets net/http drain
-// a bounded remainder so the visitor's connection can be reused. A
+// errUploadStopped, after draining the rest if finish asked for it. An HTTP/1
+// body is then closed, so the visitor's connection can be reused. A
 // multiplexed body is left for the server to reset after the handler: closing
 // an HTTP/3 body early sends STOP_SENDING ahead of the response's end.
 //
@@ -178,6 +178,7 @@ func (u *requestUpload) streamRequestBody(reqID string, writeMsg func(tunnelprot
 			u.bodyEOF.Store(true)
 		}
 		if u.stopped.Load() {
+			u.discardRest(body, chunkBuf, readErr)
 			return errUploadStopped
 		}
 		if eof {
@@ -189,8 +190,11 @@ func (u *requestUpload) streamRequestBody(reqID string, writeMsg func(tunnelprot
 		if cn > 0 {
 			sent += int64(cn)
 			if wErr := writeChunk(chunkBuf[:cn]); wErr != nil {
-				if errors.Is(wErr, errUploadStopped) {
-					return errUploadStopped // waited for the client when stopped
+				// Stopped while it waited for the client, or interrupted so
+				// that the visitor can drain.
+				if errors.Is(wErr, errUploadStopped) || (!eof && u.draining.Load()) {
+					u.discardRest(body, chunkBuf, readErr)
+					return errUploadStopped
 				}
 				return &uploadTunnelError{err: wErr}
 			}

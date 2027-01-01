@@ -382,24 +382,65 @@ func TestTunnelEndToEndQuietStreamEndsWithVisitor(t *testing.T) {
 	}
 }
 
+// answerUnread answers with size bytes and never reads the upload. It returns
+// only after a value on answered: the local HTTP server resets a connection
+// with unread input shortly after its handler, which on a slow machine could
+// cut the response before the tunnel client has read all of it.
+func answerUnread(size int64, answered <-chan struct{}) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = http.NewResponseController(w).EnableFullDuplex()
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		_, _ = io.CopyN(w, &patternReader{}, size)
+		_ = http.NewResponseController(w).Flush()
+		<-answered
+	})
+}
+
 // An application may answer without reading the upload. The visitor must get
 // the whole response, and may read it only after sending everything.
 func TestTunnelEndToEndUnreadUploadKeepsResponse(t *testing.T) {
 	const size = 40 << 20
 	for _, transport := range allTunnelTransports {
 		t.Run(transport, func(t *testing.T) {
-			h := newEndToEndTunnel(t, transport, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				_ = http.NewResponseController(w).EnableFullDuplex()
-				w.Header().Set("Content-Length", strconv.Itoa(size))
-				_, _ = io.CopyN(w, &patternReader{}, size)
-			}), 5*time.Second)
+			answered := make(chan struct{}, 2)
+			h := newEndToEndTunnel(t, transport, answerUnread(size, answered), 5*time.Second)
 			for name, client := range publicUploadClients(h) {
 				client.Timeout = 30 * time.Second
 				got := h.exchange(t, client, http.MethodPost, "/", io.LimitReader(&patternReader{}, 1<<40))
+				answered <- struct{}{}
 				if got.status != http.StatusOK || got.bodyErr != nil || len(got.body) != size {
 					t.Errorf("%s: status %d, %d bytes, %v", name, got.status, len(got.body), got.bodyErr)
 				}
 				h.assertHealthy(t, client)
+			}
+		})
+	}
+}
+
+// Closing a connection with unread upload data resets it. A visitor that is
+// still sending must be able to fall behind without losing the response's end.
+func TestTunnelEndToEndUnreadUploadKeepsLateReadTail(t *testing.T) {
+	const size, tail = 4 << 20, 256 << 10
+	for _, transport := range allTunnelTransports {
+		t.Run(transport, func(t *testing.T) {
+			answered := make(chan struct{}, 1)
+			defer func() { answered <- struct{}{} }()
+			h := newEndToEndTunnel(t, transport, answerUnread(size, answered), 5*time.Second)
+			client := publicUploadClients(h)["h1.1"]
+			client.Timeout = 30 * time.Second
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, h.url+"/", io.LimitReader(&patternReader{}, 1<<40))
+			req.Host = "bench.example.com"
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if _, err := io.CopyN(io.Discard, resp.Body, size-tail); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(1500 * time.Millisecond)
+			if n, err := io.Copy(io.Discard, resp.Body); err != nil || n != tail {
+				t.Fatalf("read %d of the last %d bytes: %v", n, tail, err)
 			}
 		})
 	}

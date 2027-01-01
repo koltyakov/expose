@@ -144,6 +144,16 @@ For the full walkthrough, DNS setup guides, and multi-route configs, see [Quick 
 
 See [Static site publishing](docs/publishing.md) for named domains, listing, deletion, and upload limits.
 
+## Use with AI agents
+
+The [expose skill](skills/expose/SKILL.md) teaches coding agents to start tunnels, publish sites, and fix common problems without prompts or blocked terminals. Install it with the [skills CLI](https://github.com/vercel-labs/skills):
+
+```bash
+npx skills add koltyakov/expose
+```
+
+Or copy the `skills/expose` folder into your agent's skills directory, for example `~/.claude/skills/` for Claude Code. Install and log in to expose first.
+
 ## Documentation
 
 See the [docs/](docs/README.md) folder for all guides - server & client configuration, [static sites](docs/static-sites.md), TLS modes, DNS setup, deployment, WAF, auto-update, troubleshooting, and more.

@@ -2,7 +2,12 @@ package cli
 
 import (
 	"context"
+	"errors"
+	"io/fs"
+	"strings"
 	"testing"
+
+	"github.com/koltyakov/expose/internal/config"
 )
 
 func TestCliFlagPassed(t *testing.T) {
@@ -163,5 +168,25 @@ func TestNormalizedServerForCompare(t *testing.T) {
 	}
 	if normalizedServerForCompare("https://home.example.com/TenantA") == normalizedServerForCompare("https://home.example.com/tenanta") {
 		t.Fatal("normalizedServerForCompare() folded a case-sensitive path")
+	}
+}
+
+func TestMissingClientCredentialsRecommendsPlainLogin(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	resolveErr := resolveClientCredentials(t.Context(), &config.ClientConfig{}, clientCredSources{})
+	if !errors.Is(resolveErr, fs.ErrNotExist) {
+		t.Fatalf("error = %v, want it to wrap the missing settings file", resolveErr)
+	}
+	for _, err := range []error{resolveErr, missingClientCredentialsError(nil)} {
+		if !strings.Contains(err.Error(), "missing client credentials. run `expose login`") {
+			t.Errorf("message does not recommend plain `expose login`: %v", err)
+		}
+		// A key passed as an argument ends up in shell history.
+		if strings.Contains(err.Error(), "--api-key") {
+			t.Errorf("message suggests passing the API key on the command line: %v", err)
+		}
 	}
 }

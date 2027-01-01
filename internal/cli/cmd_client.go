@@ -88,7 +88,9 @@ func runHTTP(ctx context.Context, args []string) int {
 	}
 	clientArgs = appendFlagIfNotEmpty(clientArgs, "--transport", transport)
 	if strings.TrimSpace(protectMode) != "" {
-		clientArgs = append(clientArgs, "--protect", protectMode)
+		// One argument: a bare --protect is rewritten to --protect=form, which
+		// would leave the mode as a positional and end flag parsing there.
+		clientArgs = append(clientArgs, "--protect="+protectMode)
 	}
 	clientArgs = append(clientArgs, output.args()...)
 	return runClient(ctx, clientArgs)
@@ -535,7 +537,7 @@ func hasNonEmpty(v string) bool {
 }
 
 func missingClientCredentialsError(cause error) error {
-	const message = "missing client credentials. run `expose login --server https://example.com --api-key <key>` or provide --server/--api-key"
+	const message = "missing client credentials. run `expose login`, or set EXPOSE_DOMAIN and EXPOSE_API_KEY"
 	if cause == nil {
 		return errors.New(message)
 	}

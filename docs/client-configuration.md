@@ -93,6 +93,8 @@ The `tunnel ready` record includes `public_url`. `--ready-timeout` gives registr
 
 Prompts only run when stdin is a terminal, so a closed or `/dev/null` stdin fails fast with an explanation instead of waiting. `EXPOSE_LOG_FORMAT=json` and `EXPOSE_LOG_REQUESTS=false` enable quiet JSON output for `static` and `up`. Use `expose list --json` to look up tunnels from another process.
 
+Coding agents can install the [expose skill](../skills/expose/SKILL.md), which covers this workflow. See [Use with AI agents](../README.md#use-with-ai-agents).
+
 ## Command-Specific Flags
 
 | Command            | Useful flags                                                                                                  |

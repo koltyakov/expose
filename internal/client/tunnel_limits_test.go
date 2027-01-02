@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -417,30 +418,78 @@ func TestTunnelEndToEndUnreadUploadKeepsResponse(t *testing.T) {
 	}
 }
 
+// answerUnreadUnsized is answerUnread for a response without Content-Length.
+// net/http ends such a response only when its handler returns, so this writes
+// the end itself to keep the connection open until answered.
+func answerUnreadUnsized(t *testing.T, size int64, answered <-chan struct{}) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = io.WriteString(rw, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+		body := httputil.NewChunkedWriter(rw)
+		_, _ = io.CopyN(body, &patternReader{}, size)
+		_ = body.Close()
+		_, _ = io.WriteString(rw, "\r\n")
+		_ = rw.Flush()
+		<-answered
+	})
+}
+
+const lateTail = 256 << 10
+
+// readTailLate keeps an HTTP/1.1 upload running, reads the response up to its
+// last lateTail bytes, pauses, and returns how many of those it still gets.
+func readTailLate(t *testing.T, h *endToEndTunnel, size int64) (int64, error) {
+	t.Helper()
+	client := publicUploadClients(h)["h1.1"]
+	client.Timeout = 30 * time.Second
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, h.url+"/", io.LimitReader(&patternReader{}, 1<<40))
+	req.Host = "bench.example.com"
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if _, err := io.CopyN(io.Discard, resp.Body, size-lateTail); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	return io.Copy(io.Discard, resp.Body)
+}
+
 // Closing a connection with unread upload data resets it. A visitor that is
 // still sending must be able to fall behind without losing the response's end.
 func TestTunnelEndToEndUnreadUploadKeepsLateReadTail(t *testing.T) {
-	const size, tail = 4 << 20, 256 << 10
+	const size = 4 << 20
 	for _, transport := range allTunnelTransports {
 		t.Run(transport, func(t *testing.T) {
 			answered := make(chan struct{}, 1)
 			defer func() { answered <- struct{}{} }()
 			h := newEndToEndTunnel(t, transport, answerUnread(size, answered), 5*time.Second)
-			client := publicUploadClients(h)["h1.1"]
-			client.Timeout = 30 * time.Second
-			req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, h.url+"/", io.LimitReader(&patternReader{}, 1<<40))
-			req.Host = "bench.example.com"
-			resp, err := client.Do(req)
-			if err != nil {
-				t.Fatal(err)
+			if n, err := readTailLate(t, h, size); err != nil || n != lateTail {
+				t.Fatalf("read %d of the last %d bytes: %v", n, lateTail, err)
 			}
-			defer func() { _ = resp.Body.Close() }()
-			if _, err := io.CopyN(io.Discard, resp.Body, size-tail); err != nil {
-				t.Fatal(err)
-			}
-			time.Sleep(1500 * time.Millisecond)
-			if n, err := io.Copy(io.Discard, resp.Body); err != nil || n != tail {
-				t.Fatalf("read %d of the last %d bytes: %v", n, tail, err)
+		})
+	}
+}
+
+// Known issue: a response without Content-Length ends only when the handler
+// returns, so the server cannot drain the upload first. net/http then waits
+// 500ms without reading and closes, which resets the visitor's connection.
+// Turn the skip into a failure together with the fix.
+func TestTunnelEndToEndUnreadUploadLateReadTailUnsized(t *testing.T) {
+	const size = 4 << 20
+	for _, transport := range allTunnelTransports {
+		t.Run(transport, func(t *testing.T) {
+			answered := make(chan struct{}, 1)
+			defer func() { answered <- struct{}{} }()
+			h := newEndToEndTunnel(t, transport, answerUnreadUnsized(t, size, answered), 5*time.Second)
+			if n, err := readTailLate(t, h, size); err != nil || n != lateTail {
+				t.Skipf("known issue: read %d of the last %d bytes: %v", n, lateTail, err)
 			}
 		})
 	}

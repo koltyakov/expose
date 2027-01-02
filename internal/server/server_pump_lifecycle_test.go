@@ -3,17 +3,23 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
+
 	"github.com/koltyakov/expose/internal/config"
 	"github.com/koltyakov/expose/internal/domain"
 )
@@ -58,19 +64,59 @@ func assertNoIdlePumpGrowth(t *testing.T, before int) {
 	}
 }
 
+// newLoopbackHTTP3Client binds its socket to 127.0.0.1. quic.DialAddr binds the
+// wildcard address, which macOS may give the port of a server on 127.0.0.1. The
+// handshake's replies then go to that server, and the dial times out.
+func newLoopbackHTTP3Client(t *testing.T, addr string) (*http3.ClientConn, func()) {
+	t.Helper()
+	serverAddr, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsConf := &tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		NextProtos:         []string{http3.NextProtoH3},
+		ServerName:         "localhost",
+		InsecureSkipVerify: true,
+	}
+	conn, err := quic.Dial(t.Context(), socket, serverAddr, tlsConf, nil)
+	if err != nil {
+		_ = socket.Close()
+		t.Fatalf("dial quic: %v", err)
+	}
+	transport := &http3.Transport{TLSClientConfig: tlsConf}
+	return transport.NewClientConn(conn), func() {
+		_ = transport.Close()
+		_ = conn.CloseWithError(0, "")
+		_ = socket.Close()
+	}
+}
+
 func TestQUICV2ServerConnectionsReleaseAllWritePumps(t *testing.T) {
 	// Keep process-wide goroutine assertions outside parallel tests.
 	srv := New(config.ServerConfig{}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), "test")
 	srv.store = &pumpLifecycleStore{}
 	connected := make(chan struct{}, 3)
+	// Each round reuses the session WaitGroup after waiting for the last one.
+	// Only UDP packets link the two, and the race detector cannot follow those.
+	// Taking this lock on both sides shows it the order.
+	var rounds sync.Mutex
 	addr, shutdown := startHTTP3IntegrationServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rounds.Lock()
+		rounds.Unlock() //nolint:staticcheck // orders the rounds, guards nothing
 		srv.handleConnectH3(w, r)
 		connected <- struct{}{}
 	}))
 	defer shutdown()
 	before := serverIdleWritePumpCount()
 	for range 3 {
-		_, client, closeClient := newHTTP3IntegrationClient(t, addr)
+		rounds.Lock()
+		rounds.Unlock() //nolint:staticcheck // see above
+		client, closeClient := newLoopbackHTTP3Client(t, addr)
 		stream, err := client.OpenRequestStream(t.Context())
 		if err != nil {
 			closeClient()

@@ -124,6 +124,13 @@ func (s *Server) Run(ctx context.Context) error {
 		ErrorLog:          log.New(newHTTPSErrorLogWriter(s.log, useDynamicACME), "", 0),
 	}
 
+	// A visitor that keeps sending after its response could otherwise hold the
+	// shutdown until uploadDrainLimit, and use up its drain time.
+	drainCtx, stopDrains := context.WithCancel(context.Background())
+	defer stopDrains()
+	s.stopUploadDrains = drainCtx.Done()
+	httpsServer.RegisterOnShutdown(stopDrains)
+
 	h3TLSConfig := http3.ConfigureTLSConfig(tlsConfig.Clone())
 	h3TLSConfig.MinVersion = tls.VersionTLS13
 	_ = os.Setenv("QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING", "true")
@@ -184,6 +191,7 @@ func (s *Server) Run(ctx context.Context) error {
 	case <-ctx.Done():
 		return s.gracefulShutdown(httpsServer, challengeServer, h3Server)
 	case err := <-errCh:
+		s.hub.stopAdmission()
 		s.forceCloseAllSessions("fatal error")
 		_ = shutdownServer(httpsServer, durationOr(s.cfg.ShutdownDrainTime, 5*time.Second))
 		_ = h3Server.Close()
@@ -462,6 +470,7 @@ func (s *Server) gracefulShutdown(httpsServer *http.Server, challengeServer *htt
 	defer func() { s.shutdownNanos.Store(time.Since(started).Nanoseconds()) }()
 	drainTimeout := durationOr(s.cfg.ShutdownDrainTime, 5*time.Second)
 	waitTimeout := durationOr(s.cfg.ShutdownWaitTime, 15*time.Second)
+	s.hub.stopAdmission()
 	s.closeBypasses()
 
 	s.log.Info("shutdown: draining connections", "timeout", drainTimeout)

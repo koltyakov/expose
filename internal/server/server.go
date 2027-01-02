@@ -100,6 +100,7 @@ type Server struct {
 	trustedProxies       []netip.Prefix
 	bypasses             map[string]*serverBypass
 	bypassWG             sync.WaitGroup
+	stopUploadDrains     <-chan struct{} // closed once the HTTPS server shuts down; nil before Run
 	basicAuthCache       basicAuthSuccessCache
 	basicAuthFlights     basicAuthFlightGroup
 	delegatedAccess      delegatedAccessSessions
@@ -166,7 +167,35 @@ type wafCounter struct {
 type hub struct {
 	mu       sync.RWMutex
 	sessions map[string]*session
-	wg       sync.WaitGroup
+	// closing is set when shutdown starts. From then on no tunnel session and
+	// no visitor WebSocket relay may start.
+	closing bool
+	// wg counts both, for shutdown to wait on. Add to it only under mu and
+	// while closing is unset. Every Add then comes before the Wait, and
+	// shutdown signals every session that it waits for.
+	wg sync.WaitGroup
+}
+
+// stopAdmission makes the sessions and wg final, apart from what ends. Call it
+// before signaling or closing the sessions and waiting for them.
+func (h *hub) stopAdmission() {
+	h.mu.Lock()
+	h.closing = true
+	h.mu.Unlock()
+}
+
+// startRelays runs the relays of one visitor WebSocket, counted by wg. It
+// starts none of them and returns false once shutdown began.
+func (h *hub) startRelays(relays ...func()) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.closing {
+		return false
+	}
+	for _, relay := range relays {
+		h.wg.Go(relay)
+	}
+	return true
 }
 
 type wsStream = tunneltransport.WSQueue

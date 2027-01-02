@@ -332,8 +332,13 @@ func (s *Server) handlePublicWebSocket(w http.ResponseWriter, r *http.Request, r
 	relayStop := make(chan struct{})
 	defer close(relayStop)
 
-	s.startPublicWSReadRelay(streamID, sess, publicConn, readDone)
-	s.startPublicWSWriteRelay(r, publicConn, stream, relayStop, writeDone)
+	if !s.hub.startRelays(
+		publicWSReadRelay(streamID, sess, publicConn, readDone),
+		publicWSWriteRelay(r, publicConn, stream, relayStop, writeDone),
+	) {
+		peerClose = wsShutdownClose(publicConn, streamID)
+		return
+	}
 
 	select {
 	case <-r.Context().Done():

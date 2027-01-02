@@ -1003,10 +1003,10 @@ func TestSessionReplacementPreventsStaleEviction(t *testing.T) {
 	first := &session{tunnelID: "tunnel-1"}
 	second := &session{tunnelID: "tunnel-1"}
 
-	if prev := srv.replaceSession("tunnel-1", first); prev != nil {
+	if prev, ok := srv.replaceSession("tunnel-1", first); prev != nil || !ok {
 		t.Fatal("expected no previous session on first attach")
 	}
-	if prev := srv.replaceSession("tunnel-1", second); prev != first {
+	if prev, ok := srv.replaceSession("tunnel-1", second); prev != first || !ok {
 		t.Fatal("expected second attach to return first session as previous")
 	}
 	if removed := srv.removeSessionIfCurrent(first); removed {

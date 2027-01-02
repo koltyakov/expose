@@ -100,3 +100,35 @@ func TestUploadDrainBounds(t *testing.T) {
 		})
 	}
 }
+
+// Shutdown ends a drain that runs, and one that starts later.
+func TestUploadDrainEndsOnShutdown(t *testing.T) {
+	for _, after := range []time.Duration{0, 700 * time.Millisecond} {
+		t.Run(after.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := &deadlineSignalWriter{httptest.NewRecorder(), make(chan struct{}, 1)}
+				r := httptest.NewRequest(http.MethodPost, "/upload", &steadyBody{1 << 30, false, w})
+				r.ContentLength = -1
+				stop := make(chan struct{})
+				u := (&Server{stopUploadDrains: stop}).startRequestUpload(w, r, "upload",
+					func(tunnelproto.Message) error { return nil }, func([]byte) error { return nil }, nil, nil)
+				time.Sleep(15 * time.Millisecond)
+				if u.completed() {
+					t.Fatal("upload ended early")
+				}
+				time.AfterFunc(after, func() { close(stop) })
+				if after == 0 {
+					<-stop
+				}
+				start := time.Now()
+				u.finish(true)
+				if took := time.Since(start); took < after || took > after+50*time.Millisecond {
+					t.Errorf("drain took %s, want %s", took, after)
+				}
+				if u.failure() != nil {
+					t.Errorf("stopped upload failed: %v", u.failure())
+				}
+			})
+		})
+	}
+}

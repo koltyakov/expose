@@ -36,14 +36,21 @@ func (s *Server) waitForPublicWSOpenAck(
 	}
 }
 
-func (s *Server) startPublicWSReadRelay(
+// wsShutdownClose ends a visitor WebSocket that opened after shutdown began.
+func wsShutdownClose(publicConn *websocket.Conn, streamID string) *tunnelproto.WSClose {
+	reason := &tunnelproto.WSClose{ID: streamID, Code: websocket.CloseGoingAway, Text: "server is shutting down"}
+	_ = publicConn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(reason.Code, reason.Text), time.Now().Add(wsLimitCloseWait))
+	return reason
+}
+
+func publicWSReadRelay(
 	streamID string,
 	sess *session,
 	publicConn *websocket.Conn,
 	readDone chan<- *tunnelproto.WSClose,
-) {
+) func() {
 	publicConn.SetReadLimit(tunneltransport.SharedWSMessageLimit)
-	s.hub.wg.Go(func() {
+	return func() {
 		defer close(readDone)
 		for {
 			msgType, payload, err := publicConn.ReadMessage()
@@ -55,17 +62,17 @@ func (s *Server) startPublicWSReadRelay(
 				return
 			}
 		}
-	})
+	}
 }
 
-func (s *Server) startPublicWSWriteRelay(
+func publicWSWriteRelay(
 	r *http.Request,
 	publicConn *websocket.Conn,
 	stream *wsStream,
 	relayStop <-chan struct{},
 	writeDone chan<- struct{},
-) {
-	s.hub.wg.Go(func() {
+) func() {
+	return func() {
 		defer close(writeDone)
 		for {
 			select {
@@ -85,7 +92,7 @@ func (s *Server) startPublicWSWriteRelay(
 				}
 			}
 		}
-	})
+	}
 }
 
 func publicWSOpenFailure(ack *tunnelproto.WSOpenAck) (status int, message string) {

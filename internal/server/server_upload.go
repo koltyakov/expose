@@ -96,6 +96,9 @@ type requestUpload struct {
 	// before letting the visitor drain. Only the handler uses it.
 	onStop func()
 
+	// stopDrain, when closed, ends a drain early: the server is shutting down.
+	stopDrain <-chan struct{}
+
 	mu  sync.Mutex
 	err error
 	// tail is set once the body was read to EOF and closed: from then on
@@ -124,7 +127,7 @@ func (s *Server) startRequestUpload(
 	// HTTP/1 net/http otherwise consumes the unread request body before the
 	// first response write, which would race the upload goroutine.
 	_ = rc.EnableFullDuplex()
-	u := &requestUpload{r: r, rc: rc, done: make(chan struct{}), interruptTunnel: interruptTunnel}
+	u := &requestUpload{r: r, rc: rc, done: make(chan struct{}), interruptTunnel: interruptTunnel, stopDrain: s.stopUploadDrains}
 	go func() {
 		err := u.streamRequestBody(reqID, writeMsg, writeChunk)
 		u.mu.Lock()
@@ -261,8 +264,9 @@ func (u *requestUpload) finish(drain bool) {
 
 // awaitDrain waits for the visitor to finish sending and reports whether the
 // upload ended. It gives up on a visitor that went quiet or reached
-// uploadDrainLimit. A pending tunnel write would keep the visitor's body from
-// being read, so it is interrupted once it has had its time.
+// uploadDrainLimit, and once the server shuts down. A pending tunnel write
+// would keep the visitor's body from being read, so it is interrupted once it
+// has had its time.
 func (u *requestUpload) awaitDrain() bool {
 	limit := time.NewTimer(uploadDrainLimit)
 	defer limit.Stop()
@@ -274,6 +278,8 @@ func (u *requestUpload) awaitDrain() bool {
 		case <-u.done:
 			return true
 		case <-limit.C:
+			return false
+		case <-u.stopDrain:
 			return false
 		case <-ticker.C:
 		}

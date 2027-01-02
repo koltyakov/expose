@@ -407,7 +407,7 @@ func (s *Server) handlePublicWebSocketH3MultiStream(w http.ResponseWriter, r *ht
 	readDone := make(chan struct{})
 	writeDone := make(chan struct{})
 
-	s.hub.wg.Go(func() {
+	readRelay := func() {
 		defer close(readDone)
 		for {
 			msgType, payload, err := publicConn.ReadMessage()
@@ -422,9 +422,8 @@ func (s *Server) handlePublicWebSocketH3MultiStream(w http.ResponseWriter, r *ht
 				return
 			}
 		}
-	})
-
-	s.hub.wg.Go(func() {
+	}
+	writeRelay := func() {
 		defer close(writeDone)
 		for {
 			msg, err := readH3StreamMessage(stream, 0, sess.usesH3StreamV2())
@@ -456,7 +455,14 @@ func (s *Server) handlePublicWebSocketH3MultiStream(w http.ResponseWriter, r *ht
 				return
 			}
 		}
-	})
+	}
+	if !s.hub.startRelays(readRelay, writeRelay) {
+		reason := wsShutdownClose(publicConn, streamID)
+		if writeStreamJSON(tunnelproto.Message{Kind: tunnelproto.KindWSClose, WSClose: reason}) == nil {
+			resetWrite = false
+		}
+		return
+	}
 
 	select {
 	case <-r.Context().Done():

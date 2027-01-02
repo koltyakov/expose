@@ -109,9 +109,10 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.activeTunnels.markConnected(snap.route.Domain.APIKeyID, tunnelID)
-	keepLiveRoute = true
 	writer := tunneltransport.NewWebSocketWritePump(conn, wsWriteTimeout, wsWriteControlQueueSize, wsWriteDataQueueSize)
-	s.activateSession(tunnelID, conn, transport, writer, sessionActivateOptions{uploadWindow: offeredUploadWindow(r)})
+	if s.activateSession(tunnelID, conn, transport, writer, sessionActivateOptions{uploadWindow: offeredUploadWindow(r)}) {
+		keepLiveRoute = true
+	}
 }
 
 func (s *Server) handleConnectH3(w http.ResponseWriter, r *http.Request) {
@@ -196,7 +197,6 @@ func (s *Server) handleConnectH3(w http.ResponseWriter, r *http.Request) {
 	}
 	stream := httpStreamer.HTTPStream()
 	s.activeTunnels.markConnected(snap.route.Domain.APIKeyID, tunnelID)
-	keepLiveRoute = true
 	var conn *quic.Conn
 	if v := r.Context().Value(http3ConnContextKey{}); v != nil {
 		if qc, ok := v.(*quic.Conn); ok {
@@ -216,7 +216,9 @@ func (s *Server) handleConnectH3(w http.ResponseWriter, r *http.Request) {
 		opts.transportName = "quic"
 	}
 	opts.uploadWindow = offeredUploadWindow(r)
-	s.activateSession(tunnelID, nil, transport, writer, opts)
+	if s.activateSession(tunnelID, nil, transport, writer, opts) {
+		keepLiveRoute = true
+	}
 }
 
 // abortH3ControlStream returns the close function for a taken-over control
@@ -332,14 +334,17 @@ func connectTokenFromRequest(r *http.Request) string {
 	return strings.TrimSpace(r.URL.Query().Get("token"))
 }
 
+// activateSession publishes a connected tunnel and starts reading from it. It
+// returns false if shutdown began: the tunnel is then closed, and no longer
+// recorded as connected unless an earlier session of it still runs. Callers
+// hold routeLifecycleMu.
 func (s *Server) activateSession(
 	tunnelID string,
 	conn *websocket.Conn,
 	transport tunneltransport.Transport,
 	writer *tunneltransport.WritePump,
 	opts sessionActivateOptions,
-) {
-	s.connectionsTotal.Add(1)
+) bool {
 	transportName := tunneltransport.NameOf(transport)
 	if strings.TrimSpace(opts.transportName) != "" {
 		transportName = strings.TrimSpace(opts.transportName)
@@ -363,8 +368,13 @@ func (s *Server) activateSession(
 	}
 	sess.transport.SetReadLimit(webSocketReadLimitFor(s.cfg))
 	sess.touch(time.Now())
+	prev, ok := s.replaceSession(tunnelID, sess)
+	if !ok {
+		s.refuseSession(sess, prev != nil)
+		return false
+	}
+	s.connectionsTotal.Add(1)
 	s.attachPublishedSession(tunnelID, sess)
-	prev := s.replaceSession(tunnelID, sess)
 	if prev != nil && prev != sess {
 		s.log.Warn("replacing existing tunnel session", "tunnel_id", tunnelID, "transport", prev.transportName)
 		if prev.h3AuthToken != "" {
@@ -377,9 +387,27 @@ func (s *Server) activateSession(
 	}
 	s.log.Info("tunnel connected", "tunnel_id", tunnelID, "transport", sess.transportName)
 
-	s.hub.wg.Go(func() {
+	go func() {
+		defer s.hub.wg.Done() // counted by replaceSession
 		s.readLoop(sess)
-	})
+	}()
+	return true
+}
+
+// refuseSession closes a tunnel that connected after shutdown began, which
+// would never be told to leave.
+func (s *Server) refuseSession(sess *session, hasCurrent bool) {
+	if sess.h3AuthToken != "" {
+		s.unregisterH3SessionToken(sess.h3AuthToken, sess)
+	}
+	sess.closeH3StreamPool()
+	_ = sess.transport.Close()
+	sess.writer.Close()
+	if !hasCurrent {
+		// The server context may already be done.
+		s.markTunnelDisconnectedNowLocked(context.Background(), sess.tunnelID)
+	}
+	s.log.Info("refused tunnel connect: server is shutting down", "tunnel_id", sess.tunnelID, "transport", sess.transportName)
 }
 
 func (s *Server) readLoop(sess *session) {
@@ -891,12 +919,19 @@ func (s *session) releaseWebSocket() {
 	s.webSocketCount.Add(-1)
 }
 
-func (s *Server) replaceSession(tunnelID string, next *session) *session {
+// replaceSession makes next the current session of its tunnel and adds it to
+// hub.wg, in one step that shutdown cannot divide. It returns the session that
+// was current. ok is false, with nothing changed, once shutdown began.
+func (s *Server) replaceSession(tunnelID string, next *session) (prev *session, ok bool) {
 	s.hub.mu.Lock()
-	prev := s.hub.sessions[tunnelID]
+	defer s.hub.mu.Unlock()
+	prev = s.hub.sessions[tunnelID]
+	if s.hub.closing {
+		return prev, false
+	}
 	s.hub.sessions[tunnelID] = next
-	s.hub.mu.Unlock()
-	return prev
+	s.hub.wg.Add(1)
+	return prev, true
 }
 
 func (s *Server) removeSessionIfCurrent(sess *session) bool {

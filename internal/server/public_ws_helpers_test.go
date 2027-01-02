@@ -189,7 +189,7 @@ func TestStartPublicWSWriteRelayWritesDataAndClose(t *testing.T) {
 		Kind:    tunnelproto.KindWSClose,
 		WSClose: &tunnelproto.WSClose{ID: "ws_1", Code: websocket.CloseNormalClosure, Text: "bye"},
 	}, 0)
-	srv.startPublicWSWriteRelay(req, publicConn, stream, relayStop, writeDone)
+	srv.hub.startRelays(publicWSWriteRelay(req, publicConn, stream, relayStop, writeDone))
 
 	if err := peerConn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatalf("SetReadDeadline() error = %v", err)
@@ -230,7 +230,7 @@ func TestStartPublicWSReadRelayWritesDataAndReturnsCloseReason(t *testing.T) {
 	defer sess.writer.Close()
 
 	readDone := make(chan *tunnelproto.WSClose, 1)
-	srv.startPublicWSReadRelay("ws_1", sess, publicConn, readDone)
+	srv.hub.startRelays(publicWSReadRelay("ws_1", sess, publicConn, readDone))
 
 	if err := peerConn.WriteMessage(websocket.TextMessage, []byte("hello")); err != nil {
 		t.Fatalf("WriteMessage() error = %v", err)

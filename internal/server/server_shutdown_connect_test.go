@@ -81,9 +81,14 @@ func (*shutdownConnectStore) FindRouteByTunnelID(_ context.Context, id string) (
 	}, nil
 }
 
-func runShutdownConnectServer(t *testing.T, store *shutdownConnectStore) (srv *Server, addr string, stop func(), done <-chan error) {
+func runShutdownConnectServer(t *testing.T, store serverStore) (srv *Server, addr string, stop func(), done <-chan error) {
 	t.Helper()
 	certFile, keyFile := writeTLSKeyPairFiles(t, selfSignedCertForLoopback(t))
+	return runShutdownConnectServerWithCert(t, store, certFile, keyFile)
+}
+
+func runShutdownConnectServerWithCert(t *testing.T, store serverStore, certFile, keyFile string) (srv *Server, addr string, stop func(), done <-chan error) {
+	t.Helper()
 	for range 10 {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {

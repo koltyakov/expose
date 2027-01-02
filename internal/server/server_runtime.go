@@ -53,7 +53,8 @@ func (s *Server) Run(ctx context.Context) error {
 		s.disconnectWg.Wait()
 	}()
 
-	go s.runDisconnectWorker(disconnectCtx)
+	// Counted before it starts: a startup error may reach the Wait first.
+	s.disconnectWg.Go(func() { s.runDisconnectWorker(disconnectCtx) })
 	go s.runJanitor(ctx)
 	go s.runDomainTouchWorker(ctx)
 	// The visitor writer outlives the listeners: its deferred stop runs after

@@ -56,9 +56,6 @@ func (s *Server) completeDisconnectBatch(tunnelIDs []string) {
 }
 
 func (s *Server) runDisconnectWorker(ctx context.Context) {
-	s.disconnectWg.Add(1)
-	defer s.disconnectWg.Done()
-
 	// The flush timer is armed only while a batch is pending, so an idle
 	// server does not wake every disconnectFlushInterval.
 	timer := time.NewTimer(disconnectFlushInterval)

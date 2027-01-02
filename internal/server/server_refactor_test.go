@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -384,6 +385,37 @@ func TestDisconnectWorkerRecordsDrainedDisconnectsAfterShutdown(t *testing.T) {
 		}
 	default:
 		t.Fatal("queued disconnect was not recorded during shutdown drain")
+	}
+}
+
+// A server that fails as soon as its worker was launched still waits for it.
+// The caller closes the store once Run returned.
+func TestStartupFailureWaitsForDisconnectWorker(t *testing.T) {
+	t.Parallel()
+
+	certDir := t.TempDir()
+	for round := range 1000 {
+		var recorded atomic.Int64
+		// Wildcard mode without a certificate fails right after the launch.
+		srv := New(config.ServerConfig{
+			BaseDomain: "example.com", TLSMode: "wildcard", CertCacheDir: certDir,
+			HeartbeatCheckInterval: time.Minute, CleanupInterval: time.Hour,
+		}, nil, slog.New(slog.DiscardHandler), "test")
+		srv.store = &stubServerStore{setTunnelsDisconnectedFn: func(context.Context, []string) error {
+			recorded.Add(1)
+			return nil
+		}}
+		srv.queueTunnelDisconnect("tunnel")
+		ctx, cancel := context.WithCancel(t.Context())
+		err := srv.Run(ctx)
+		got := recorded.Load()
+		cancel()
+		if err == nil {
+			t.Fatal("Run started without a certificate")
+		}
+		if got != 1 {
+			t.Fatalf("round %d: Run returned before the worker recorded the disconnect", round)
+		}
 	}
 }
 
